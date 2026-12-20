@@ -1,0 +1,490 @@
+\documentclass[aspectratio=169,10pt]{beamer}
+
+\usepackage{iftex}
+\ifPDFTeX
+  \usepackage[utf8]{inputenc}
+  \usepackage[T5]{fontenc}
+  \usepackage[vietnamese]{babel}
+  \usepackage{lmodern}
+\else
+  \usepackage{fontspec}
+  \usepackage{polyglossia}
+  \setdefaultlanguage{vietnamese}
+\fi
+
+\usepackage{amsmath,amssymb}
+\usepackage{booktabs}
+\usepackage{array}
+\usepackage{graphicx}
+\usepackage{tikz}
+\usetikzlibrary{arrows.meta,positioning}
+\graphicspath{{figures/}{docs/figures/}}
+
+% --- Ultra-Minimalist Pure-Black Beamer Style ---
+\usetheme{default}
+\setbeamertemplate{navigation symbols}{}
+\setbeamersize{text margin left=8mm,text margin right=8mm}
+
+\setbeamercolor{background canvas}{bg=white}
+\setbeamercolor{normal text}{fg=black}
+\setbeamercolor{title}{fg=black}
+\setbeamercolor{subtitle}{fg=black}
+\setbeamercolor{frametitle}{fg=black}
+\setbeamercolor{structure}{fg=black}
+\setbeamercolor{item}{fg=black}
+\setbeamercolor{enumerate item}{fg=black}
+\setbeamercolor{footline}{fg=black}
+
+\setbeamerfont{title}{size=\Large,series=\bfseries}
+\setbeamerfont{subtitle}{size=\normalsize}
+\setbeamerfont{frametitle}{size=\large,series=\bfseries}
+\setbeamerfont{footline}{size=\scriptsize}
+
+\setbeamertemplate{itemize item}{--}
+\setbeamertemplate{itemize subitem}{\textbullet}
+\setlength{\leftmargini}{1.1em}
+\setlength{\leftmarginii}{1.0em}
+
+\setbeamertemplate{frametitle}{%
+  \vspace{2mm}
+  \insertframetitle\par
+  \vspace{1mm}
+  \hrule height 0.4pt
+  \vspace{-1mm}
+}
+
+\setbeamertemplate{footline}{%
+  \hfill\insertframenumber\,/\,\inserttotalframenumber\hspace{7mm}\vspace{3mm}
+}
+
+\newcommand{\cmark}[1]{[#1]}
+
+\title{Thuật toán Học Tăng Cường trong Phòng Thủ SplitFed LLM\\và Các Rào Cản khi Ứng Dụng Lượng Tử}
+\subtitle{Kiến trúc RL Phân cấp, Mô hình QNN tính giá trị Q, Giới hạn Lý thuyết--Thực nghiệm và Hướng Thay thế}
+\author{Hệ thống SplitFed LLM (Flan-T5) \& Phòng thủ Học tăng cường Phân cấp}
+\date{\today}
+
+\begin{document}
+
+% ==============================================================================
+% SLIDE 1: TRANG TIÊU ĐỀ
+% ==============================================================================
+\begin{frame}[plain]
+  \vspace{14mm}
+  \begin{flushleft}
+    {\usebeamerfont{title}\inserttitle\par}
+    \vspace{4mm}
+    {\usebeamerfont{subtitle}\insertsubtitle\par}
+    \vspace{8mm}
+    \hrule height 0.5pt
+    \vspace{5mm}
+    {\small\insertauthor\par}
+    \vspace{2mm}
+    {\footnotesize\insertdate\par}
+  \end{flushleft}
+\end{frame}
+
+% ==============================================================================
+% SLIDE 2: BẢNG ĐẶC TRƯNG ĐẦU VÀO LIÊN QUAN ĐẾN MẠCH LƯỢNG TỬ
+% ==============================================================================
+\begin{frame}{Đặc trưng Đầu vào: Thành phần, Số chiều \& Miền giá trị}
+  \footnotesize
+  Mỗi cửa sổ quan sát có \textbf{89 chiều} (lịch sử 8 cửa sổ = \textbf{712 chiều}), tách thành nhánh hành vi đưa vào mạch lượng tử (84 chiều) và nhánh ngữ cảnh tách riêng (5 chiều):
+  \vspace{1.5mm}
+  \begin{center}
+    \scriptsize
+    \renewcommand{\arraystretch}{1.12}
+    \begin{tabular}{@{}p{0.23\textwidth}rp{0.18\textwidth}p{0.41\textwidth}@{}}
+      \toprule
+      \textbf{Đầu vào} & \textbf{Số chiều} & \textbf{Miền giá trị} & \textbf{Nội dung chi tiết} \\
+      \midrule
+      Kích hoạt (Activation) & 29 & Liên tục (28) + 1 cờ & Thống kê phân phối, 8 phác thảo, chuẩn theo vị trí token, hiệp phương sai ẩn. \\
+      Cập nhật tham số & 20 & Liên tục & Chuẩn $L_2$/RMS/$L_\infty$, chuẩn phổ từng tầng, tỷ lệ dấu dương, tỷ lệ client/máy chủ, 8 phác thảo. \\
+      Gradient & 17 & Liên tục (16) + 1 cờ & Thống kê phân phối, độ thưa, tứ phân vị, 8 phác thảo (bằng 0 trong pha D). \\
+      Truyền thông \& thời gian & 14 & Liên tục / Rời rạc & Dung lượng gửi/nhận, tốc độ thông điệp, thời gian xử lý, độ dài chuỗi, số lô/mẫu. \\
+      Độ lệch hành vi & 4 & Liên tục (3) + 1 cờ & Độ lệch lịch sử, độ lệch tâm cụm, tương đồng cosin, cờ vi phạm pha D. \\
+      Ngữ cảnh tách khỏi mạch & 5 & Chủ yếu Rời rạc & 4 cờ nhị phân $\{0,1\}$ (pha D/F, 3 nhóm client) và 1 rủi ro trước đó $\in [0,1]$. \\
+      \bottomrule
+    \end{tabular}
+  \end{center}
+  \vspace{1.5mm}
+  \footnotesize
+  \textbf{Tổng hợp:} Nhánh hành vi \textbf{84 chiều} ($84\times 8 = 672$, chủ yếu liên tục) được nén thành \textbf{6 góc quay liên tục} $(-\frac{\pi}{2}, \frac{\pi}{2})$ nạp vào 6 qubit; nhánh ngữ cảnh \textbf{5 chiều} ghép sau khi đo \textbf{18 giá trị liên tục} $[-1,1]$ từ mạch.
+\end{frame}
+
+% ==============================================================================
+% SLIDE 3: MÔ HÌNH RL DÙNG QUANTUM NEURAL NETWORK ĐỂ TÍNH GIÁ TRỊ Q
+% ==============================================================================
+\begin{frame}{Mô hình RL dùng Quantum Neural Network để tính giá trị Q}
+  \begin{center}
+    \begin{tikzpicture}[
+      box/.style={draw=black,fill=white,rounded corners=2pt,minimum height=7.5mm,align=center,font=\scriptsize,inner sep=3.5pt,line width=0.5pt},
+      qbox/.style={draw=black,fill=white,rounded corners=2pt,minimum height=7.5mm,align=center,font=\scriptsize,inner sep=3.5pt,line width=0.8pt},
+      arr/.style={-{Stealth[length=1.7mm]},draw=black,line width=0.55pt},
+      darr/.style={-{Stealth[length=1.7mm]},draw=black,dashed,line width=0.5pt}
+    ]
+      \node[box] (in) at (0, 0) {Chuỗi\\$S_t \in \mathbb{R}^{8\times 89}$};
+      \node[box] (gru) at (2.6, 0.95) {Mạng GRU (64)\\(84 biến liên tục)};
+      \node[box] (enc) at (5.3, 0.95) {Nén 6 góc\\$\frac{\pi}{2}\tanh(\cdot)$};
+      \node[qbox] (vqc) at (8.0, 0.95) {\textbf{Mạch lượng tử 6 qubit}\\18 kỳ vọng đo \& co giãn};
+      \node[box] (syn) at (5.3, -0.85) {Nhúng ngữ cảnh rời rạc\\(5 biến cửa sổ cuối $\to$ 8)};
+      \node[box] (cat) at (10.5, 0) {Ghép\\(26 chiều)};
+      \node[qbox] (mlp) at (12.6, 0) {Lớp MLP\\$\mathbf{5 \text{ giá trị } Q}$};
+      \node[box,dashed] (loop) at (6.3, -1.90) {Vòng lặp huấn luyện: Double DQN + Bộ nhớ ưu tiên PER + Cập nhật mềm Polyak};
+
+      \draw[arr] (in.east) |- (gru.west);
+      \draw[arr] (in.east) |- (syn.west);
+      \draw[arr] (gru.east) -- (enc.west);
+      \draw[arr] (enc.east) -- (vqc.west);
+      \draw[arr] (vqc.east) -| (cat.north);
+      \draw[arr] (syn.east) -| (cat.south);
+      \draw[arr] (cat.east) -- (mlp.west);
+      \draw[darr] (mlp.south) |- (loop.east);
+      \draw[darr] (vqc.south |- loop.north) -- (vqc.south);
+      \draw[darr] (gru.south |- loop.north) -- (gru.south);
+    \end{tikzpicture}
+  \end{center}
+  \vspace{1mm}
+  \footnotesize
+  \setlength{\itemsep}{2.5pt}
+  \begin{itemize}
+    \item \textbf{Phân bổ 31.765 tham số:} gồm \textbf{31.663} tham số cổ điển (chuẩn hóa đầu vào, mạng GRU, lớp nhúng ngữ cảnh và MLP đầu ra) kết hợp với \textbf{102 tham số lõi lượng tử} (48 góc quay biến phân, 18 hệ số tỷ lệ nạp lại dữ liệu và 36 tham số co giãn/dịch chuyển đầu ra).
+    \item \textbf{Thiết kế không dùng đường tắt cổ điển:} toàn bộ thông tin chuỗi hành vi liên tục đều đi qua nút thắt 6 qubit rồi hợp nhất với vector ngữ cảnh 8 chiều để tính 5 giá trị Q; tối ưu bằng Double DQN kết hợp bộ nhớ ưu tiên PER \cmark{10,11} với 3 nhóm tốc độ học riêng biệt.
+  \end{itemize}
+\end{frame}
+
+% ==============================================================================
+% SLIDE 4: SƠ ĐỒ MẠCH LƯỢNG TỬ 6-QUBIT TÍNH GIÁ TRỊ Q
+% ==============================================================================
+\begin{frame}{Mạch Lượng tử 6-Qubit tính giá trị Q (Data Re-uploading)}
+  \begin{center}
+    \begin{tikzpicture}[
+      gate/.style={draw=black,fill=white,minimum height=4.1mm,inner sep=1.5pt,font=\tiny,line width=0.5pt},
+      meas/.style={draw=black,fill=white,minimum width=4.0mm,minimum height=4.1mm,inner sep=1pt,font=\tiny,line width=0.5pt},
+      wire/.style={draw=black,line width=0.45pt},
+      ctrl/.style={fill=black,circle,inner sep=1.1pt},
+      targ/.style={draw=black,circle,inner sep=0pt,minimum size=2.6mm,line width=0.5pt}
+    ]
+      \draw[dashed,draw=black,rounded corners=2pt,line width=0.5pt] (0.90, 0.34) rectangle (7.85, -2.92);
+      \node[font=\scriptsize] at (4.38, 0.56) {Khối Data Re-uploading lặp $L = 3$ tầng ($\ell = 0, 1, 2$)};
+
+      \foreach \w/\y in {0/0, 1/-0.52, 2/-1.04, 3/-1.56, 4/-2.08, 5/-2.60} {
+        \node[font=\scriptsize,anchor=east] at (0.55, \y) {$q_\w:|0\rangle$};
+        \draw[wire] (0.58, \y) -- (11.25, \y);
+        \node[gate] at (1.70, \y) {$R_Y(s_{\ell,\w}\phi_\w)$};
+        \node[gate] at (3.20, \y) {$R_Y(\theta_{\ell,\w,0})$};
+        \node[gate] at (4.55, \y) {$R_Z(\theta_{\ell,\w,1})$};
+        \node[gate] at (8.60, \y) {$R_Y(\theta_{3,\w,0})$};
+        \node[gate] at (9.95, \y) {$R_Z(\theta_{3,\w,1})$};
+        \node[meas] at (11.05, \y) {M};
+      }
+
+      \foreach \c/\t/\x in {0/1/5.55, 1/2/5.95, 2/3/6.35, 3/4/6.75, 4/5/7.15, 5/0/7.55} {
+        \pgfmathsetmacro{\yc}{-\c * 0.52}
+        \pgfmathsetmacro{\yt}{-\t * 0.52}
+        \draw[draw=black,line width=0.5pt] (\x, \yc) -- (\x, \yt);
+        \node[ctrl] at (\x, \yc) {};
+        \node[targ] at (\x, \yt) {};
+        \draw[draw=black,line width=0.45pt] (\x-0.13, \yt) -- (\x+0.13, \yt);
+        \draw[draw=black,line width=0.45pt] (\x, \yt-0.13) -- (\x, \yt+0.13);
+      }
+
+      \node[draw=black,fill=white,rounded corners=2pt,align=left,font=\scriptsize,inner sep=4pt,anchor=west,line width=0.5pt] at (11.45, -1.30) {
+        \textbf{18 giá trị đo:}\\[1.5mm]
+        $6\times\langle X_w\rangle$\\[1mm]
+        $6\times\langle Z_w\rangle$\\[1mm]
+        $6\times\langle Z_w Z_{(w+1)\bmod 6}\rangle$
+      };
+    \end{tikzpicture}
+  \end{center}
+  \vspace{1mm}
+  \footnotesize
+  \setlength{\itemsep}{2.5pt}
+  \begin{itemize}
+    \item \textbf{Độ phức tạp cổng \& tham số:} mỗi lượt chạy dùng $O(n L)$ cổng lượng tử (với $n=6, L=3$: $2n(L+1)+nL = 66$ góc quay học được và $nL = 18$ cổng hai qubit CNOT).
+    \item \textbf{Độ phức tạp mô phỏng \& phần cứng:} mô phỏng trạng thái thuần tốn thời gian $O(n L \cdot 2^n)$ và bộ nhớ $O(2^n)$; mô phỏng nhiễu ma trận mật độ tốn $O(n L \cdot 4^n)$ và bộ nhớ $O(4^n)$; huấn luyện bằng dịch tham số trên thiết bị thật cần $O(P \cdot N_{\text{shot}})$ lượt đo mỗi mẫu qua 2 nhóm cơ sở đo ($X$ và $Z/ZZ$).
+  \end{itemize}
+\end{frame}
+
+% ==============================================================================
+% SLIDE 5: KẾT QUẢ RL CỔ ĐIỂN (1/3) - SAI SỐ PHÁT HIỆN TẤN CÔNG
+% ==============================================================================
+\begin{frame}{Kết quả RL Cổ điển (1/3): Sai số Phát hiện (FPR / FNR)}
+  \begin{center}
+    \includegraphics[width=0.72\textwidth,height=45mm,keepaspectratio]{mts_defense_detection.png}
+  \end{center}
+  \vspace{1mm}
+  \footnotesize
+  \begin{flushleft}
+    \textbf{Đánh giá (Vừa tốt vừa xấu --- chưa tối ưu):} \textbf{Tốt:} từ vòng 6 tỷ lệ bỏ sót (FNR) về 0,0 và AUROC tăng tới 0,913. \textbf{Xấu:} tỷ lệ báo nhầm (FPR) kẹt dai dẳng 3,3\%--8,5\% suốt 15 vòng (F1 chỉ 0,34--0,56) và vòng 18 tái bỏ sót 6,7\%; mô hình cổ điển chưa phân tách sạch hai lớp.
+  \end{flushleft}
+\end{frame}
+
+% ==============================================================================
+% SLIDE 6: KẾT QUẢ RL CỔ ĐIỂN (2/3) - DIỄN BIẾN PHÂN NHÓM CLIENT
+% ==============================================================================
+\begin{frame}{Kết quả RL Cổ điển (2/3): Diễn biến Phân nhóm Client}
+  \begin{center}
+    \includegraphics[width=0.72\textwidth,height=45mm,keepaspectratio]{mts_defense_clusters.png}
+  \end{center}
+  \vspace{1mm}
+  \footnotesize
+  \begin{flushleft}
+    \textbf{Đánh giá (Xu hướng XẤU):} Chỉ có 10 client độc hại nhưng lỗi báo nhầm tích lũy đẩy 26--43 client sang nhóm cách ly và thử thách; nhóm tin cậy tụt từ 98 xuống còn 57--62/90 client sạch ở nửa sau. Phạt oan $\sim$1/3 client sạch kéo dài tới vòng 20 là khuyết điểm nghiêm trọng.
+  \end{flushleft}
+\end{frame}
+
+% ==============================================================================
+% SLIDE 7: KẾT QUẢ RL CỔ ĐIỂN (3/3) - ĐỘ CHÍNH XÁC QUA PHA D VÀ PHA F
+% ==============================================================================
+\begin{frame}{Kết quả RL Cổ điển (3/3): Độ chính xác qua Pha D \& Pha F}
+  \begin{center}
+    \includegraphics[width=0.72\textwidth,height=45mm,keepaspectratio]{mts_metric_phases.png}
+  \end{center}
+  \vspace{1mm}
+  \footnotesize
+  \begin{flushleft}
+    \textbf{Đánh giá (Hướng đi TỐT nhưng tốc độ học CHẬM):} \textbf{Tốt:} độ chính xác tăng ổn định qua 20 vòng, không bị tấn công phá vỡ và pha F cải thiện rõ hơn pha D. \textbf{Xấu:} biên độ tăng rất nhỏ ($0{,}3351 \to 0{,}3377$, chỉ $+0{,}26\%$), một phần do cách ly oan quá nhiều client sạch làm hụt dữ liệu huấn luyện.
+  \end{flushleft}
+\end{frame}
+
+% ==============================================================================
+% SLIDE 8: KHÓ KHĂN 1 - KHÔNG GIAN TRẠNG THÁI QUÁ LỚN & THIẾU BỘ NHỚ POMDP
+% ==============================================================================
+\begin{frame}{Khó khăn 1: Không gian Trạng thái quá lớn \& Thiếu Bộ nhớ POMDP}
+  \footnotesize
+  \setlength{\itemsep}{4.5pt}
+  \begin{itemize}
+    \item \textbf{Chênh lệch quy mô đầu vào so với QRL hiện có:}
+      \begin{itemize}
+        \setlength{\itemsep}{2pt}
+        \item Bài báo tổng quan của \textbf{Chen (2024)} \cmark{1} chỉ ra QRL hiện chủ yếu áp dụng cho môi trường nhỏ 4 chiều (như bài toán cân bằng con lắc ngược) hoặc không gian rời rạc nhỏ.
+        \item \textbf{Prabhashana et al. (IEEE GLOBECOM 2025)} \cmark{2} dùng Q-DRL cho mạng 6G SAGIN nhưng trạng thái chỉ gồm $n = \mathbf{8}$ biến (nhỏ hơn bài toán của ta \textbf{89 lần}), trong khi độ phức tạp mỗi bước học đã tăng theo hàm mũ:
+          $$\mathcal{C} = O\!\left(n L^2 (3n-1)\cdot 2^n + n\cdot 2^n + n N_{\text{shot}} + n^2\right)$$
+      \end{itemize}
+    \item \textbf{Xung đột giữa POMDP phi dừng \cmark{3} cần trí nhớ và mạch lượng tử không bộ nhớ:}
+      \begin{itemize}
+        \setlength{\itemsep}{2pt}
+        \item Do \emph{Định lý Không sao chép} và sự sụp đổ hàm sóng khi đo đạc, mạch lượng tử thuần không tự duy trì được trạng thái ẩn $h_t$ qua chuỗi thời gian.
+        \item Việc lượng tử hóa mạng hồi quy (QLSTM) lại đòi hỏi lan truyền ngược qua thời gian trên mạch biến phân với chi phí tính toán khổng lồ \cmark{1}, nên hệ thống vẫn buộc phải dùng mạng GRU cổ điển.
+      \end{itemize}
+    \item \textbf{Bằng chứng từ thực tiễn thiết kế hệ thống:} Các bài toán điều khiển mạng động, phi dừng và đa chiều gần đây đều lựa chọn DRL cổ điển (học sâu, đồ thị, phân cấp, đa tác tử) \cmark{4--9}.
+  \end{itemize}
+\end{frame}
+
+% ==============================================================================
+% SLIDE 9: KHÓ KHĂN 2 - LƯỠNG NAN BARREN PLATEAUS VS GIẢM CHIỀU
+% ==============================================================================
+\begin{frame}{Khó khăn 2: Lưỡng nan Barren Plateaus ($n$ lớn) vs. Giảm chiều ($n$ nhỏ)}
+  \begin{columns}[T,totalwidth=\textwidth]
+    \begin{column}{0.48\textwidth}
+      \textbf{Hướng A: Tăng số qubit ($n = 20\text{--}89$)}
+      \vspace{2mm}
+      \footnotesize
+      \setlength{\itemsep}{3pt}
+      \begin{itemize}
+        \item \textbf{Hiệu ứng Barren Plateaus \cmark{14--16}:} khi tăng $n$ và độ sâu rối để đủ sức biểu diễn 712 biến, phương sai gradient tắt theo hàm mũ:
+          $$\mathbb{E}_\theta[\partial_{\theta_k} C] = 0, \quad \operatorname{Var}_\theta[\partial_{\theta_k} C] \in O\!\left(\frac{1}{2^n}\right)$$
+        \item \textbf{Bất đẳng thức Chebyshev:}
+          $$P(|\partial_{\theta_k} C| \ge c) \in O\!\left(\frac{1}{c^2 2^n}\right) \implies N_{\text{shot}} \in \Omega(2^n)$$
+        \item Với $n=89$, $2^{89} \approx 6{,}2 \times 10^{26}$ --- không thể huấn luyện trên phần cứng thật lẫn mô phỏng cổ điển (bộ nhớ tăng theo $2^n$ hoặc $4^n$).
+      \end{itemize}
+    \end{column}
+    \begin{column}{0.49\textwidth}
+      \textbf{Hướng B: Giảm chiều về $n = 4\text{--}6$ qubit}
+      \vspace{2mm}
+      \footnotesize
+      \setlength{\itemsep}{3pt}
+      \begin{itemize}
+        \item \textbf{Giảm chiều tách rời (PCA / Autoencoder):}
+          \begin{itemize}
+            \setlength{\itemsep}{1.5pt}
+            \item Theo \emph{Bất đẳng thức Xử lý Dữ liệu} \cmark{17}: $I(Y_{\text{tấn công}}; Z_t) \le I(Y_{\text{tấn công}}; S_t)$. Ép 712 xuống 6 chiều gây mất thông tin không thể khôi phục.
+            \item Tỷ lệ mẫu xấu thấp (2\%--10%) khiến PCA ưu tiên giữ phương sai client sạch và xóa các thành phần nhỏ chứa backdoor; môi trường phi dừng làm xoay trục chiếu liên tục.
+          \end{itemize}
+        \item \textbf{Giảm chiều học đầu-cuối (GRU + VQC):}
+          \begin{itemize}
+            \setlength{\itemsep}{1.5pt}
+            \item \emph{Ưu thế cổ điển:} khi mạng GRU (~31K tham số) đã nén tốt 712 chiều thành 6 chiều tách lớp, công việc khó nhất đã xong ở phần cổ điển, còn VQC tạo nút thắt truyền ngược.
+          \end{itemize}
+      \end{itemize}
+    \end{column}
+  \end{columns}
+\end{frame}
+
+% ==============================================================================
+% SLIDE 10: KHÓ KHĂN 3 - CHI PHÍ DOUBLE DQN & ĐỐI CHỨNG THỰC NGHIỆM
+% ==============================================================================
+\begin{frame}{Khó khăn 3: Chi phí Double DQN \& Bằng chứng Đối chứng Thực nghiệm}
+  \scriptsize
+  Mỗi bước cập nhật Double DQN cần gọi mạng \textbf{3 lần}. Nếu tính đạo hàm bằng quy tắc dịch tham số \cmark{12,13} trên phần cứng thật (lô 16 mẫu, 66 góc, 2 nhóm đo), mỗi lô học cần \textbf{4,42 triệu lượt đo} (ở 1.024 shot) hoặc \textbf{17,69 triệu lượt đo} (ở 4.096 shot). Kết quả đối chứng trên dữ liệu đã ghi (1.000 bước, lô 64, hạt giống 42):
+  \vspace{2mm}
+  \begin{center}
+    \begin{tabular}{@{}lrrrrrr@{}}
+      \toprule
+      \textbf{Mô hình} & \textbf{Tổng tham số (Lõi)} & \textbf{ms/bước} & \textbf{MSE kiểm tra} & \textbf{F1} & \textbf{AUROC} & \textbf{Cho qua sạch} \\
+      \midrule
+      GRU gốc & 34.617 (---) & 2,03 & 7,7906 & 1,000 & 1,000 & 32,58\% \\
+      GRU + PER & 34.617 (---) & 2,65 & 4,4823 & 1,000 & 1,000 & 77,68\% \\
+      Mạng nén cổ điển & 31.831 (168) & 3,26 & 4,0954 & 1,000 & 1,000 & 96,62\% \\
+      \textbf{Mô hình lai QNN} & \textbf{31.765 (102)} & \textbf{60,30} & \textbf{3,7109} & \textbf{1,000} & \textbf{1,000} & \textbf{96,58\%} \\
+      Tắt mạch sau học & 31.765 (102) & --- & 4,0012 & 0,409 & 0,950 & 31,91\% \\
+      \bottomrule
+    \end{tabular}
+  \end{center}
+  \vspace{2mm}
+  \footnotesize
+  \setlength{\itemsep}{2pt}
+  \begin{itemize}
+    \item \textbf{Đánh đổi bất lợi về tốc độ:} So với mạng nén cổ điển đối xứng tham số, mô hình lai QNN chỉ giảm sai số Bellman 9,4\% nhưng \textbf{chậm hơn 18,5 lần} (cùng quỹ thời gian chỉ học được ~54 bước so với 1.000 bước), trong khi F1 và tỷ lệ cho qua client sạch tương đương nhau.
+  \end{itemize}
+\end{frame}
+
+% ==============================================================================
+% SLIDE 11: HƯỚNG THAY THẾ - TRÍCH ĐẶC TRƯNG LƯỢNG TỬ CỐ ĐỊNH (SỐ LIỆU)
+% ==============================================================================
+\begin{frame}{Hướng Thay thế: Trích Đặc trưng Lượng tử Cố định (Số liệu)}
+  \begin{center}
+    \begin{tikzpicture}[
+      box/.style={draw=black,fill=white,rounded corners=2pt,minimum height=7.0mm,align=center,font=\scriptsize,inner sep=3.5pt,line width=0.5pt},
+      qbox/.style={draw=black,fill=white,rounded corners=2pt,minimum height=7.0mm,align=center,font=\scriptsize,inner sep=3.5pt,line width=0.8pt},
+      arr/.style={-{Stealth[length=1.7mm]},draw=black,line width=0.55pt}
+    ]
+      \node[box] (in) at (0, 0) {Chuỗi $S_t$\\($8\times 89$)};
+      \node[box] (gru) at (4.4, 0.72) {Mạng GRU cổ điển\\(64 chiều ẩn, giữ 5 ngữ cảnh)};
+      \node[box] (sp) at (2.8, -0.72) {84 biến\\cửa sổ cuối};
+      \node[qbox] (qf) at (5.6, -0.72) {\textbf{Mạch lượng tử cố định}\\(chạy 1 lần, lưu cache)};
+      \node[box] (ad) at (8.5, -0.72) {Bộ thích nghi\\(khởi tạo = 0)};
+      \node[box] (add) at (10.3, 0.72) {$+$};
+      \node[box] (head) at (12.3, 0.72) {Đầu ra MLP\\5 giá trị Q};
+
+      \draw[arr] (in.east) |- (gru.west);
+      \draw[arr] (in.east) |- (sp.west);
+      \draw[arr] (sp.east) -- (qf.west);
+      \draw[arr] (qf.east) -- (ad.west);
+      \draw[arr] (gru.east) -- (add.west);
+      \draw[arr] (ad.east) -| (add.south);
+      \draw[arr] (add.east) -- (head.west);
+    \end{tikzpicture}
+  \end{center}
+  \vspace{1.5mm}
+  \begin{columns}[T,totalwidth=\textwidth]
+    \begin{column}{0.48\textwidth}
+      \scriptsize
+      \textbf{Tốc độ trên CPU (4 qubit, 2 tầng, lô 16):}
+      \vspace{1.5mm}
+      \begin{center}
+        \begin{tabular}{@{}lrr@{}}
+          \toprule
+          \textbf{Mô hình} & \textbf{Trích/cửa sổ} & \textbf{Cập nhật/lô} \\
+          \midrule
+          GRU thuần & --- & 2,18 ms \\
+          \textbf{Trích lượng tử cố định} & \textbf{6,31 ms} & \textbf{2,30 ms} \\
+          QNN học cùng giá trị Q & Trong mạng & 29,41 ms \\
+          \bottomrule
+        \end{tabular}
+      \end{center}
+      Tốc độ cập nhật RL nhanh hơn \textbf{12,8 lần} ($29{,}41 \to 2{,}30$ ms/lô); 0 lần gọi mạch khi huấn luyện.
+    \end{column}
+    \begin{column}{0.49\textwidth}
+      \scriptsize
+      \textbf{Chạy thử MedDialog (6 qubit, 3 tầng $\to$ 18 đặc trưng):}
+      \vspace{1.5mm}
+      \begin{center}
+        \begin{tabular}{@{}rrrrr@{}}
+          \toprule
+          \textbf{Vòng (Pha)} & \textbf{Bước học} & \textbf{Mất mát RL} & \textbf{$\|W\|_F$} & \textbf{AUROC} \\
+          \midrule
+          1 (D) & 51 & 1,912 & 0,140 & 0,585 \\
+          2 (D) & 560 & 0,090 & 0,555 & 0,676 \\
+          3 (F) & 734 & 0,107 & 0,519 & 0,690 \\
+          \bottomrule
+        \end{tabular}
+      \end{center}
+      Chuẩn trọng số bộ thích nghi $\|W\|_F$ tăng $0 \to 0{,}555$; AUROC tăng $0{,}585 \to 0{,}690$.
+    \end{column}
+  \end{columns}
+\end{frame}
+
+% ==============================================================================
+% SLIDE 12: KẾT QUẢ TRÍCH ĐẶC TRƯNG LƯỢNG TỬ 15 VÒNG (1/2) - SAI SỐ PHÁT HIỆN
+% ==============================================================================
+\begin{frame}{Kết quả Trích Đặc trưng Lượng tử 15 vòng (1/2): Sai số Phát hiện}
+  \begin{center}
+    \includegraphics[width=0.72\textwidth,height=44mm,keepaspectratio]{qfeat_defense_detection.png}
+  \end{center}
+  \vspace{1mm}
+  \footnotesize
+  \begin{flushleft}
+    \textbf{Đánh giá (Pha D RẤT TỐT --- Chuyển Pha F RẤT XẤU):} \textbf{Tốt:} ở pha D ổn định (vòng 7--11), mô hình đạt tuyệt đối $\text{FPR}=\text{FNR}=0$, $\text{F1}=1{,}00$ (vượt xa cổ điển $\text{FPR}=3{,}3\text{--}8{,}5\%$, $\text{F1}=0{,}34\text{--}0{,}56$), AUROC cuối đạt 0,895 và FNR giữ 0,0 suốt vòng 7--15. \textbf{Xấu:} cứ mỗi lần chuyển sang pha F (vòng 3, 12, 14), FPR lại vọt lên 50\%--57\% (F1 sập còn 0,13--0,18) do lá chắn an toàn ghi đè khi độ lệch tự thân nhảy lên $6{,}8\text{--}7{,}1$ vượt ngưỡng cứng 4,0 --- kém ổn định hơn hẳn cổ điển khi đổi pha.
+  \end{flushleft}
+\end{frame}
+
+% ==============================================================================
+% SLIDE 13: KẾT QUẢ TRÍCH ĐẶC TRƯNG LƯỢNG TỬ 15 VÒNG (2/2) - PHÂN NHÓM CLIENT
+% ==============================================================================
+\begin{frame}{Kết quả Trích Đặc trưng Lượng tử 15 vòng (2/2): Phân nhóm Client}
+  \begin{center}
+    \includegraphics[width=0.72\textwidth,height=44mm,keepaspectratio]{qfeat_defense_clusters.png}
+  \end{center}
+  \vspace{1mm}
+  \footnotesize
+  \begin{flushleft}
+    \textbf{Đánh giá (Pha D RẤT TỐT --- Sập nhóm lặp lại ở Pha F RẤT XẤU):} \textbf{Tốt:} trong 6 vòng pha D (vòng 6--11) tách chuẩn xác 90 tin cậy / 0 thử thách / 10 cách ly, không phạt oan client sạch như cổ điển (chỉ giữ 57--74 tin cậy). \textbf{Xấu:} ở cả 3 vòng mở pha F (vòng 3, 12, 14), toàn bộ 100/100 client bị đẩy vào cách ly (nhóm tin cậy về 0), kéo theo vòng kế tiếp phải phục hồi nên \textbf{6/15 vòng (40\%) không có cập nhật máy chủ} (độ chính xác đóng băng ở 0,4078 suốt vòng 12--15).
+  \end{flushleft}
+\end{frame}
+
+% ==============================================================================
+% SLIDE 14: ĐÓNG GÓP CHÍNH (MAIN CONTRIBUTIONS)
+% ==============================================================================
+\begin{frame}{Đóng góp Chính (Main Contributions)}
+  \small
+  \setlength{\itemsep}{6pt}
+  \begin{enumerate}
+    \item \textbf{Chứng minh QRL không hiệu quả cho bài toán \& Tái khẳng định nhận định của Chen (2024) \cmark{1}:}\\
+      Chứng minh bằng phân tích lý thuyết và thực nghiệm đối chứng rằng đặt mạch lượng tử trực tiếp làm mạng Q cho phòng thủ SplitFed LLM (712 biến liên tục, POMDP phi dừng, Double DQN) không hiệu quả --- chậm hơn \textbf{18,5 lần} so với mạng nén cổ điển mà F1 và tỷ lệ cho qua client sạch chỉ tương đương. Kết quả tái khẳng định định lượng nhận định của \textbf{Chen (2024)} \cmark{1} về giới hạn chiều đầu vào và nguyên tắc chỉ dùng lượng tử ở thành phần phù hợp.
+    \item \textbf{Lợi thế Biểu diễn của Trích Xuất Đặc Trưng Lượng Tử Cố Định:}\\
+      Khai thác chồng chập, cổng rối CNOT và phép đo đa cơ sở $\{X, Z, ZZ\}$ để ánh xạ 84 tín hiệu hành vi sang không gian đặc trưng phi tuyến giàu tương quan bậc hai mà \textbf{không cần huấn luyện mạch}, bổ trợ trực tiếp cho mạng GRU (chuẩn bộ thích nghi tăng $0 \to 0{,}555$, AUROC tăng $0{,}585 \to 0{,}690$).
+    \item \textbf{Lợi thế Tốc độ, Độ ổn định \& An toàn Khởi điểm:}\\
+      Cơ chế chạy mạch 1 lần/cửa sổ và lưu cache trong bộ nhớ học giúp tăng tốc cập nhật RL \textbf{12,8 lần} ($29{,}41 \to 2{,}30$ ms/lô, tiệm cận GRU thuần $2{,}18$ ms/lô), triệt tiêu hoàn toàn Barren Plateaus cùng chi phí dịch tham số, và bộ thích nghi khởi tạo bằng 0 bảo toàn hiệu năng gốc của GRU.
+  \end{enumerate}
+\end{frame}
+
+% ==============================================================================
+% SLIDE 15: TÀI LIỆU THAM KHẢO CHÍNH
+% ==============================================================================
+\begin{frame}{Tài liệu Tham khảo Chính}
+  \scriptsize
+  \begin{columns}[T,totalwidth=\textwidth]
+    \begin{column}{0.48\textwidth}
+      \setlength{\itemsep}{2.5pt}
+      \begin{enumerate}
+        \item S. Y.-C. Chen, \emph{An Introduction to Quantum RL (QRL)}, arXiv:2409.05846, 2024.
+        \item S. C. Prabhashana et al., \emph{Quantum DRL for Green UAV Positioning in 6G SAGIN}, IEEE GLOBECOM, pp. 6484--6489, 2025.
+        \item R. S. Sutton \& A. G. Barto, \emph{Reinforcement Learning: An Introduction}, 2nd ed., MIT Press, 2018.
+        \item Y. Xie et al., \emph{Mountainous UAV RL}, IEEE GLOBECOM, 2025.
+        \item M. Yan et al., \emph{Deep Graph RL for UAV-VEC}, IEEE GLOBECOM, 2025.
+        \item Z. Hong et al., \emph{Distributed DRL Satellite Handover}, IEEE IoTJ, 2026.
+        \item Y. Afif et al., \emph{MARL for LEO Networks}, IEEE JRFID, 2026.
+        \item D. Zhao et al., \emph{Hierarchical RL for Dense LEO}, IEEE TWC, 2026.
+        \item A. Samim et al., \emph{Predictive MAPPO for 6G LEO}, IEEE TNSM, 2026.
+      \end{enumerate}
+    \end{column}
+    \begin{column}{0.49\textwidth}
+      \setlength{\itemsep}{2.5pt}
+      \begin{enumerate}
+        \setcounter{enumi}{9}
+        \item H. van Hasselt et al., \emph{Deep RL with Double Q-learning}, AAAI, 2016.
+        \item T. Schaul et al., \emph{Prioritized Experience Replay}, ICLR, 2016.
+        \item K. Mitarai et al., \emph{Quantum Circuit Learning}, Phys. Rev. A 98, 032309, 2018.
+        \item M. Schuld et al., \emph{Analytic Gradients on Quantum Hardware}, Phys. Rev. A 99, 032331, 2019.
+        \item J. R. McClean et al., \emph{Barren Plateaus in QNN Landscapes}, Nature Comm. 9, 4812, 2018.
+        \item M. Cerezo et al., \emph{Cost-Dependent Barren Plateaus}, Nature Comm. 12, 1791, 2021.
+        \item A. Sequeira et al., \emph{Trainability Issues in Quantum Policy Gradients}, MLST, 2024.
+        \item T. M. Cover \& J. A. Thomas, \emph{Elements of Information Theory}, 2nd ed., Wiley, 2006.
+      \end{enumerate}
+    \end{column}
+  \end{columns}
+\end{frame}
+
+\end{document}

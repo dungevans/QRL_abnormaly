@@ -1,0 +1,100 @@
+experiment:
+  name: t5_mts_mtba
+  seed: 42
+
+model:
+  name: T5
+  split_mode: u_shape
+  # T5 uses client embedding -> server encoder -> client decoder/LM head.
+  cut_layer: 1
+  tail_layers: 1
+  total_blocks: 12
+  allow_random_init: false
+  train_bert_classifier: false
+  train_gpt2_lm_head: false
+  train_t5_lm_head: false
+  lora:
+    rank: 8
+    alpha: 16
+    dropout: 0.05
+
+paths:
+  model_checkpoint: ""
+  model_name_or_path: google/flan-t5-base
+  tokenizer_name_or_path: google/flan-t5-base
+  dataset_dir: configs/train.csv
+  output_dir: ../outputs/poisoning/t5_mts_random_noise
+
+data:
+  name: MTS
+  sequence_length: 512
+  target_length: 256
+  max_train_samples: 12000
+  max_val_samples: 1000
+  e2e_partition_key: food
+
+federation:
+  num_clients: 100
+  samples_per_client: 100
+  sample_with_replacement: true
+  non_iid:
+    mode: dominant
+    dirichlet_alpha: 0.3
+    dominant_ratio: 0.85
+    shards_per_client: 2
+
+training:
+  global_rounds: 20
+  local_epochs: 1
+  batch_size: 4
+  microbatch_scheduler: parallel_1f1b
+  pipeline_depth: 4
+  learning_rate: 0.0001
+  weight_decay: 0.01
+  grad_clip_norm: 1.0
+  use_bf16: true
+  device: auto
+
+communication:
+  wire_bytes_per_element: 2
+  count_model_sync: false
+
+phase_switch:
+  enabled: false
+  initial_phase: phase_1
+  next_phase: phase_2
+  trigger: plateau
+  target: null
+  direction: auto
+  patience: 3
+  epsilon: 0.002
+  min_rounds: 3
+
+attacks:
+  enabled: true
+  evaluate_benign_reference: true
+  success:
+    accuracy_drop_threshold: 0.05
+    perplexity_ratio_threshold: 1.20
+    backdoor_asr_threshold: 0.50
+  groups:
+    - name: medical_model_poisoning
+      attack_type: model_poisoning
+      num_clients: 5
+      selection: random
+      schedule:
+        start_round: 1
+        end_round: null
+        every_n_rounds: 1
+        activation_probability: 1.0
+      model_poisoning:
+        strategy: random_noise     #scaling, sign_flip, opt_fang, random_noise, gaussian_noise, lie, min_max, min_sum 
+        scale_factor: 30.0    # Dung cho: scaling, sign_flip, opt_fang
+        noise_std: 7.0        # Dung cho: random_noise, gaussian_noise
+        lie_direction: -1.5    # Dung cho: lie
+        lie_z: 2.5            # Dung cho: lie
+        search_steps: 20      # Dung cho: min_max, min_sum
+        max_search_scale: 6.0 # Dung cho: min_max, min_sum
+
+defense:
+  enabled: false

@@ -1,0 +1,58 @@
+# Same data/model/metrics as the one-client SFT reference; 100 virtual clients.
+experiment:
+  name: t5_meddialog_splitfed
+  seed: 42
+model:
+  name: T5
+  split_mode: u_shape
+  train_t5_lm_head: false
+  lora:
+    rank: 8
+    alpha: 16
+    dropout: 0.05
+paths:
+  model_name_or_path: google/flan-t5-base
+  tokenizer_name_or_path: google/flan-t5-base
+  dataset_dir: OpenMed/MedDialog
+  output_dir: ../outputs/meddialog/t5_meddialog_sf_final
+data:
+  name: MEDDIALOG
+  hf_revision: 9c7b64847343e078265312d9ecfb58cf746da804
+  sequence_length: 512
+  target_length: 256
+  max_train_samples: 12000
+  max_val_samples: 1000
+  max_test_samples: 1000
+federation:
+  num_clients: 100
+  samples_per_client: 120
+  sample_with_replacement: false
+  disjoint_partitions: true
+  non_iid:
+    mode: iid
+training:
+  global_rounds: 20
+  local_epochs: 1
+  batch_size: 4
+  learning_rate: 0.0001
+  weight_decay: 0.01
+  grad_clip_norm: 1.0
+  microbatch_scheduler: parallel_1f1b
+  pipeline_depth: 4
+  use_bf16: true
+  device: auto
+phase_switch:
+  enabled: false
+attacks:
+  enabled: false
+defense:
+  enabled: false
+benchmark:
+  enabled: true
+  every_rounds: 1
+  max_samples: 256
+  max_new_tokens: 256
+  num_beams: 4
+  evaluate_before_training: true
+  evaluate_test: true
+  save_predictions: true

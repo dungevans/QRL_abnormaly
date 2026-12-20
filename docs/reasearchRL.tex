@@ -1,0 +1,321 @@
+\documentclass[11pt,a4paper]{article}
+
+\usepackage[utf8]{inputenc}
+\usepackage[T5]{fontenc}
+\usepackage[vietnamese]{babel}
+\usepackage{amsmath,amssymb,amsthm}
+\usepackage{booktabs}
+\usepackage{array}
+\usepackage{tabularx}
+\usepackage{multirow}
+\usepackage{geometry}
+\usepackage{xcolor}
+\usepackage{enumitem}
+\usepackage{algorithm}
+\usepackage{algpseudocode}
+\usepackage{tikz}
+\usetikzlibrary{arrows.meta,positioning,shapes.geometric,fit,calc}
+\usepackage[hidelinks]{hyperref}
+
+\geometry{margin=2.1cm}
+\setlength{\parindent}{0pt}
+\setlength{\parskip}{0.45em}
+
+\newtheorem{proposition}{Mệnh đề}
+\newtheorem{remark}{Nhận xét}
+
+\title{\textbf{Quantum-Native HQ-DRDQN: Kiến trúc Học Tăng cường Lượng tử Đa cơ sở\\Tách Hội chứng cho Phòng thủ SplitFed LLM Chống Đầu độc \& Backdoor}}
+\author{Báo cáo Nghiên cứu \& Cải tiến Kiến trúc QRL --- Dự án \texttt{Hybrid-Solution}}
+\date{Tháng 12, 2026}
+
+\begin{document}
+\maketitle
+
+\begin{abstract}
+Trong hệ thống học liên kết tách lớp chữ U (\textit{U-shape SplitFed}) cho mô hình ngôn ngữ lớn (Flan-T5), bộ điều khiển phòng thủ phân cấp sử dụng tác tử Học tăng cường sâu hồi quy để phát hiện các client thực hiện tấn công cửa hậu đa kịch bản (MTBA) và đầu độc mô hình. Phiên bản lai lượng tử trước đó (\texttt{HybridLSTMVQCQNetwork}) sao chép kiến trúc phân loại nhị phân của Ubale et al. (2025) gặp hiện tượng sụp đổ chính sách (\texttt{TPR = 0.000}, \texttt{F1 = 0.000}), sai số Bellman cao (\texttt{TrainLoss = 0.7106}, \texttt{TestMSE = 5.1662}) và độ trễ huấn luyện cực lớn ($1{,}493.33\text{ ms/step}$). Nghiên cứu này phân tích toàn diện các khiếm khuyết về kỹ thuật, hình học lượng tử và bất đối xứng phép đo của bản cũ, đồng thời tích hợp cơ chế tách luồng hội chứng (\textit{Syndrome Split}) từ Lee et al. (IEEE TQE 2026) và cổng an toàn dựa trên bất định (\textit{Uncertainty-Gated Safe Control}) lấy cảm hứng từ Zhao et al. (IEEE TQE 2026) để đề xuất kiến trúc \textbf{Quantum-Native Multi-Basis HQ-DRDQN}. Kiến trúc loại bỏ hoàn toàn nhánh nối tắt cổ điển 32 chiều (\texttt{use\_residual = False}) để lõi lượng tử $n_q=6$ qubit, $L=3$ tầng (\textbf{102 tham số lõi}) thực sự đảm nhiệm suy luận chính, kết hợp mã hóa góc nội xạ $\frac{\pi}{2}\tanh(\cdot)$, tái nạp dữ liệu (\textit{Data Re-uploading}), đo đa cơ sở không giao hoán $\{X_i, Z_i, Z_i Z_{i+1}\}$ ($18$ chiều), tỷ lệ đầu ra khả huấn ($2\eta$ kèm $L_2$ regularization), Prioritized Experience Replay ($\alpha=0.4$) và cập nhật mục tiêu mềm Polyak ($\tau=0.01$). Thực nghiệm công bằng trên $9{,}597$ cửa sổ thực từ \texttt{defense\_trace.csv} chứng minh \textbf{HQ-DRDQN (Pure Quantum)} đạt \texttt{TPR = 1.000}, \texttt{FPR = 0.000}, \texttt{F1 = 1.000}, \texttt{AUROC = 1.000}, \texttt{AUPRC = 1.000}, sai số Bellman \texttt{TestMSE = 3.7109} thấp nhất toàn bảng (so với $4.4823$ của GRU+PER và $4.0954$ của Classical Bottleneck cùng kiến trúc với $168$ tham số lõi), và giữ $96.58\%$ client sạch ở \texttt{ALLOW}. Phép thử \textit{Zero-VQC Ablation} (đặt đầu ra lượng tử về 0) khiến \texttt{F1} sụp đổ từ $1.000$ xuống $0.409$ và \texttt{AUPRC} rớt từ $1.000$ xuống $0.194$, khẳng định vai trò quyết định của mạch lượng tử. Ở chế độ ít dữ liệu ($25\%$) và mô phỏng nhiễu phần cứng NISQ (\textit{depolarizing noise} tới $p=0.020$ trên \texttt{default.mixed} và đo hữu hạn $1{,}024$ shots), mô hình vẫn duy trì \texttt{F1} $\ge 0.981$ và \texttt{AUROC = 1.000}.
+\end{abstract}
+
+% ==============================================================================
+\section{Giới thiệu và Bài toán Nghiên cứu}
+% ==============================================================================
+
+Học liên kết tách lớp (\textit{SplitFed Learning}) cho phép huấn luyện các mô hình ngôn ngữ lớn (LLM) như Flan-T5 trong miền y tế (\texttt{MedDialog}, \texttt{MTS}) mà không cần tập trung dữ liệu bệnh nhân. Tuy nhiên, kẻ tấn công có thể cài đặt cửa hậu đa kịch bản (MTBA) hoặc đầu độc gradient trên một tỷ lệ nhỏ client. Bộ điều khiển \texttt{HierarchicalDefenseController} mô hình hóa bài toán phát hiện và điều phối từng client thành một quy trình quyết định Markov quan sát một phần (POMDP), trong đó tác tử \texttt{risk\_agent} tiếp nhận chuỗi lịch sử $T=8$ cửa sổ ($D=90$ đặc trưng) và xuất ra 5 giá trị $Q(s,a)$ ứng với tập hành động $\{\texttt{ALLOW}, \texttt{FORWARD\_ONLY}, \texttt{AUDIT}, \texttt{QUARANTINE}, \texttt{RESET}\}$.
+
+Các công trình Học tăng cường Lượng tử (QRL) nền tảng chủ yếu đánh giá trên các môi trường điều khiển bậc thấp 2--4 chiều (CartPole, FrozenLake) với phân phối lớp cân bằng. Khi chuyển sang bài toán phòng thủ SplitFed LLM (90 chiều quan sát, tỷ lệ mẫu độc hại chỉ $2.17\%\text{--}3.99\%$), việc sao chép thụ động các kiến trúc phân loại lai lượng tử (như Ubale et al.~\cite{ubale2025toward}) dẫn đến thất bại hoàn toàn. Mục tiêu của nghiên cứu này là xây dựng một kiến trúc QRL thuần lượng tử ở tầng nút cổ chai (\textit{Quantum-Native}), không dựa vào nhánh nối tắt cổ điển cỡ lớn, nhưng vẫn hội tụ chính xác, nhanh hơn đáng kể và chống chịu được nhiễu phần cứng NISQ.
+
+% ==============================================================================
+\section{Phân tích Nguyên nhân Gốc rễ của Giải pháp Cũ}
+% ==============================================================================
+
+Qua kiểm tra mã nguồn \texttt{src/splitfed/config.py}, \texttt{src/splitfed/defense/rl.py} và chạy chẩn đoán trên \texttt{defense\_trace.csv}, chúng tôi xác định \textbf{9 khiếm khuyết gốc rễ} của phiên bản cũ và các bẫy hội tụ trong QRL phòng thủ:
+
+\begin{enumerate}[leftmargin=1.5em]
+    \item \textbf{Lỗi cấu hình \texttt{lstm\_layers = 100000000000}}: Giá trị mặc định trong \texttt{QuantumQConfig} gây tràn bộ nhớ ngay khi khởi tạo mạng Q mặc định.
+    \item \textbf{Khóa cứng backend và nút cổ chai \texttt{per\_sample}}: Ép chạy \texttt{lightning.gpu} hoặc vòng lặp tuần tự \texttt{per\_sample} bên trong \texttt{TorchLayer} trên \texttt{lightning.qubit + adjoint} tiêu tốn $1{,}493.33\text{ ms/step}$ ($B=64, n_q=10, L=2$).
+    \item \textbf{Mã hóa góc không giới hạn và va chạm cực Bloch tại $\pm\pi$}: Đưa trực tiếp đầu ra tuyến tính vào $R_Y(\theta)$ gây tràn chu kỳ $2\pi$. Nếu dùng $\pi\tanh(\cdot)$, hai cực đối lập $\pm\pi$ va chạm vào cùng trạng thái $|1\rangle$ ($\cos(\pm\pi)=-1$) kèm đạo hàm kép triệt tiêu ($\tanh'\to 0$ và $\sin(\pm\pi)=0$).
+    \item \textbf{Giới hạn phổ Fourier bậc 1}: \texttt{AngleEmbedding} đơn lần chỉ biểu diễn được hàm bậc một $\Omega=\{0, \pm 1\}$~\cite{schuld2021effect}.
+    \item \textbf{Khởi tạo $[0, 2\pi]$ gây Barren Plateaus}: Tham số quay trải đều $[0, 2\pi]$ trên 10 qubit đẩy mạch vào trạng thái ngẫu nhiên Haar, làm phương sai gradient suy giảm theo hàm mũ~\cite{mcclean2018barren,grant2019initialization}.
+    \item \textbf{Bất đối xứng chẵn của phép đo $Z$ quanh 0}: Với mã hóa $R_Y(\tilde{z})$ và khởi tạo cận đồng nhất $\theta \in [-0.1, 0.1]$, kỳ vọng $\langle Z \rangle \approx \cos(\tilde{z})$ là hàm chẵn, không phân biệt dấu $\pm\tilde{z}$ và có đạo hàm bằng 0 tại gốc, làm bản Pure Quantum chỉ đo $Z$ hội tụ \texttt{argmax} chậm.
+    \item \textbf{Trộn lẫn biến trạng thái rời rạc vào nút cổ chai lượng tử}: Đưa 5 cờ ngữ cảnh rời rạc (\texttt{cluster\_is\_*}, \texttt{phase\_is\_full}, \texttt{previous\_risk\_score}) vào chung 6 góc quay làm lãng phí qubit cho tín hiệu rời rạc thay vì tập trung toàn bộ không gian Hilbert cho hành vi liên tục.
+    \item \textbf{Lệch thang đo và rò rỉ tốc độ học ở đầu ra}: Đo kỳ vọng trong $[-1, 1]$ trong khi giá trị $Q$ mục tiêu đạt $[0, 25]$. Nếu đặt tốc độ học của tầng tỷ lệ đầu ra quá lớn ($10\eta$), bộ tỷ lệ tăng vọt theo đa số mẫu lành tính (96\%) trước khi VQC kịp tách mẫu độc hại; đồng thời \texttt{LayerNorm} sau GRU làm mất độ lớn $\|h_t\|_2$ và nhánh \texttt{Dueling} gây rò rỉ $V(s)$ sang hành động hiếm.
+    \item \textbf{Lấy mẫu đồng đều dưới mất cân bằng $36:1$}: Replay Buffer đồng đều và \textit{hard sync} khiến tác tử bỏ qua $3.99\%$ chuyển tiếp độc hại (\texttt{TPR = 0.000}).
+\end{enumerate}
+
+% ==============================================================================
+\section{Cơ sở Lý thuyết và Kết nối với Các Công trình IEEE TQE 2026}
+% ==============================================================================
+
+Thiết kế mới kế thừa các nguyên lý nền tảng về tính phổ quát của tái nạp dữ liệu~\cite{perez2020data,schuld2021effect}, tỷ lệ đầu ra khả huấn cho Q-learning~\cite{skolik2022quantum}, QRL hồi quy cho POMDP~\cite{chen2020variational,chen2023quantum}, khởi tạo tránh barren plateau~\cite{grant2019initialization}, Prioritized Experience Replay~\cite{schaul2016prioritized}, đồng thời tích hợp trực tiếp hai cơ chế then chốt từ các bài báo mới nhất trên \textit{IEEE Transactions on Quantum Engineering} (2026):
+\begin{itemize}[leftmargin=1.5em]
+    \item \textbf{Tách luồng Hội chứng (Syndrome Split Embedding)} từ Lee et al.~\cite{lee2026measurement}: Trong bài toán điều khiển an toàn dựa trên đo lường cho pin lượng tử, Lee et al. nén tín hiệu rời rạc thành mã hội chứng và đưa qua một tầng \textit{learned embedding} 8 chiều riêng biệt trước khi ghép với các đặc trưng liên tục, giúp giảm độ trễ và tránh nhiễu thang đo. Áp dụng vào phòng thủ SplitFed, chúng tôi tách 5 đặc trưng ngữ cảnh rời rạc (\texttt{SYNDROME\_CONTEXT\_FEATURES}) ra một nhánh embedding 8 chiều riêng, giải phóng toàn bộ $n_q = 6$ qubit cho 85 đặc trưng hành vi liên tục. Chúng tôi cũng kế thừa quy trình kiểm chứng độ bền dưới nhiễu phần cứng và suy giảm tín hiệu từ~\cite{lee2026measurement}.
+    \item \textbf{Cổng An toàn dựa trên Bất định (Uncertainty-Gated Safe Control)} lấy cảm hứng từ Zhao et al.~\cite{zhao2026dissipative}: Zhao et al. kết hợp bộ điều khiển ổn định giải tích Lyapunov với chính sách RL thích nghi thông qua cổng phụ thuộc trạng thái $u(t) = u_L(t) + g_t(u_R(t) - u_L(t))$ nhằm giữ quỹ đạo an toàn khi tác nhân khám phá hoặc gặp trôi dạt đột ngột. Tương ứng trong \texttt{HierarchicalDefenseController}, chúng tôi bổ sung tham số \texttt{uncertainty\_gate\_threshold}: khi entropy chuẩn hóa của phân phối $Q$ vượt ngưỡng và điểm bất thường vượt ngưỡng kiểm tra, quyết định tự động chuyển mềm về bộ quy tắc chuẩn hóa tin cậy \texttt{robust\_bootstrap}.
+\end{itemize}
+
+% ==============================================================================
+\section{Kiến trúc Đề xuất: Quantum-Native Multi-Basis HQ-DRDQN}
+% ==============================================================================
+
+Kiến trúc đề xuất loại bỏ hoàn toàn nhánh nối tắt cổ điển 32 chiều (\texttt{use\_residual = False}), buộc toàn bộ biểu diễn hành vi liên tục phải đi qua nút cổ chai lượng tử $n_q = 6$ qubit (chỉ \textbf{102 tham số lõi}). Hình~\ref{fig:hq_arch} và Hình~\ref{fig:vqc_circuit} minh họa kiến trúc tổng thể và mạch lượng tử đa cơ sở.
+
+\begin{figure}[htbp]
+\centering
+\begin{tikzpicture}[
+    node distance=0.55cm and 0.6cm,
+    cbox/.style={rectangle, draw=blue!70!black, thick, rounded corners=3pt, minimum height=0.88cm, minimum width=2.0cm, align=center, font=\footnotesize, fill=blue!6},
+    qbox/.style={rectangle, draw=violet!80!black, thick, rounded corners=3pt, minimum height=1.15cm, minimum width=3.1cm, align=center, font=\footnotesize, fill=violet!8},
+    sbox/.style={rectangle, draw=orange!80!black, thick, rounded corners=3pt, minimum height=0.85cm, minimum width=2.4cm, align=center, font=\footnotesize, fill=orange!10},
+    fbox/.style={rectangle, draw=teal!80!black, thick, rounded corners=3pt, minimum height=0.88cm, minimum width=2.7cm, align=center, font=\footnotesize, fill=teal!8},
+    arr/.style={-{Stealth[length=2.2mm]}, thick}
+]
+\node[cbox] (inp) {Chuỗi $S_{c,t}$\\$(B, 8, D)$\\+ \texttt{LayerNorm}};
+\node[cbox, right=of inp] (gru) {Liên tục ($D_c=85$)\\GRU ($H=64$, no LN)};
+\node[cbox, right=of gru] (ang) {Mã hóa góc\\$\frac{\pi}{2}\tanh(W_r h_t)$};
+\node[qbox, right=of ang] (vqc) {\textbf{Multi-Basis VQC}\\$n_q=6, L=3$ ($102$ params)\\Đo $\{X_i, Z_i, Z_i Z_{i+1}\} \in \mathbb{R}^{18}$\\+ Scale $\boldsymbol{\alpha}_o \odot \mathbf{o} + \boldsymbol{\beta}_o$};
+\node[sbox, below=0.85cm of gru] (synd) {Hội chứng ($D_s=5$)\\$\mathrm{SiLU}(\mathrm{Linear}(5 \to 8))$};
+\node[fbox, below=0.85cm of vqc] (head) {Nối $[\mathbf{q}_{\text{scaled}}(18), e_{\text{synd}}(8)]$\\$\to$ MLP Head $\to Q \in \mathbb{R}^5$};
+
+\draw[arr] (inp) -- (gru);
+\draw[arr] (inp.south) |- (synd.west);
+\draw[arr] (gru) -- node[above, font=\scriptsize]{$h_t$} (ang);
+\draw[arr] (ang) -- node[above, font=\scriptsize]{$\tilde{z}_t$} (vqc);
+\draw[arr] (vqc.south) -- (head.north);
+\draw[arr] (synd.east) -- (head.west);
+\end{tikzpicture}
+\caption{Kiến trúc Quantum-Native Multi-Basis HQ-DRDQN tách luồng hội chứng (không dùng nhánh nối tắt cổ điển).}
+\label{fig:hq_arch}
+\end{figure}
+
+\begin{figure}[htbp]
+\centering
+\begin{tikzpicture}[scale=0.90, every node/.style={font=\scriptsize}]
+\foreach \q in {0,1,2,3} {
+    \draw[thick] (0, -\q*0.85) -- (12.1, -\q*0.85);
+    \node[left] at (0, -\q*0.85) {$q_{\q}: |0\rangle$};
+}
+\foreach \q in {0,1,2,3} {
+    \node[draw, fill=cyan!12, minimum width=1.15cm, minimum height=0.52cm] at (1.3, -\q*0.85) {$R_Y(\lambda_{l,\q}\tilde{z}_\q)$};
+    \node[draw, fill=violet!12, minimum width=1.1cm, minimum height=0.52cm] at (3.0, -\q*0.85) {$R_Y(\theta_0)R_Z(\theta_1)$};
+}
+\foreach \q/\t in {0/1, 1/2, 2/3} {
+    \draw[thick] (4.4+\q*0.35, -\q*0.85) -- (4.4+\q*0.35, -\t*0.85);
+    \filldraw (4.4+\q*0.35, -\q*0.85) circle (2pt);
+    \draw[thick] (4.4+\q*0.35, -\t*0.85) circle (4pt);
+}
+\draw[dashed, gray, rounded corners=4pt] (0.5, 0.45) rectangle (5.6, -3.0);
+\node[above, gray] at (3.05, 0.45) {Lặp $L=3$ tầng (sải vòng $r_l = (l \bmod (n_q-1)) + 1$, kèm kênh nhiễu nếu \texttt{default.mixed})};
+
+\foreach \q in {0,1,2,3} {
+    \node[draw, fill=violet!12, minimum width=1.1cm, minimum height=0.52cm] at (6.9, -\q*0.85) {$R_Y(\theta'_0)R_Z(\theta'_1)$};
+    \node[draw, fill=orange!15, minimum width=1.45cm, minimum height=0.52cm] at (9.1, -\q*0.85) {$\langle X_{\q}\rangle,\langle Z_{\q}\rangle$};
+}
+\node[draw, fill=green!12, minimum width=1.75cm, minimum height=2.9cm, align=center] at (11.15, -1.275) {Tương quan\\$\langle Z_i Z_{i+1} \rangle$\\($3n_q = 18$ chiều)};
+\end{tikzpicture}
+\caption{Mạch lượng tử tái nạp dữ liệu với phép đo đa cơ sở không giao hoán $\{X_i, Z_i, Z_i Z_{i+1}\}$.}
+\label{fig:vqc_circuit}
+\end{figure}
+
+\subsection{Mô hình Toán học Chi tiết}
+
+\paragraph{1. Tách luồng Hội chứng và Mã hóa Liên tục:}
+Cho chuỗi đầu vào đã chuẩn hóa $\tilde{S}_{c,t} = \mathrm{LayerNorm}(S_{c,t}) \in \mathbb{R}^{B \times T \times D}$. Tập chỉ số đặc trưng được phân hoạch thành kênh liên tục $\mathcal{I}_c$ ($D_c = 85$ đặc trưng telemetry/drift) và kênh hội chứng rời rạc $\mathcal{I}_s$ ($D_s = 5$ cờ trạng thái cụm/pha/rủi ro trước):
+\begin{equation}
+h_t = \mathrm{GRU}(\tilde{S}_{c,t}[\,:\,,\,:\,,\,\mathcal{I}_c\,])_{-1} \in \mathbb{R}^{B \times 64}, \qquad
+e_{\text{synd}} = \mathrm{SiLU}\!\left(W_s \tilde{S}_{c,t}[\,:\,, -1, \mathcal{I}_s] + b_s\right) \in \mathbb{R}^{B \times 8}.
+\end{equation}
+Trạng thái ẩn $h_t$ không qua \texttt{LayerNorm} (\texttt{use\_hidden\_norm = False}) để bảo toàn biên độ $\|h_t\|_2$.
+
+\paragraph{2. Mã hóa góc nội xạ trên nửa bán cầu Bloch:}
+\begin{equation}
+\tilde{z}_t = \frac{\pi}{2}\tanh(W_r h_t + b_r) \in \left(-\frac{\pi}{2}, \frac{\pi}{2}\right)^{n_q}.
+\end{equation}
+\begin{proposition}
+Với miền góc $\tilde{z}_t \in (-\frac{\pi}{2}, \frac{\pi}{2})^{n_q}$, phép nhúng $R_y(\tilde{z})$ đơn ánh trên mặt cầu Bloch, loại bỏ điểm va chạm biên $\cos(\pm\pi) = -1$.
+\end{proposition}
+
+\paragraph{3. Mạch Tái nạp Dữ liệu và Đo Đa cơ sở Không giao hoán $\{X_i, Z_i, Z_i Z_{i+1}\}$:}
+Mỗi tầng $l \in \{0, 1, 2\}$ áp dụng:
+\begin{equation}
+U_l(\tilde{z}_t; \boldsymbol{\theta}_l, \boldsymbol{\lambda}_l) = E_{\text{ring}}(r_l) \left(\bigotimes_{w=0}^{n_q-1} R_Z(\theta_{l,w,1}) R_Y(\theta_{l,w,0})\right) \left(\bigotimes_{w=0}^{n_q-1} R_Y(\lambda_{l,w}\tilde{z}_{t,w})\right),
+\end{equation}
+kèm lớp xoay cuối $\boldsymbol{\theta}_3$, khởi tạo $\boldsymbol{\theta} \sim \mathcal{U}(-0.1, 0.1)$. Vector quan sát trị gồm $3 n_q = 18$ kỳ vọng không giao hoán:
+\begin{equation}
+\mathbf{o}_t = \Bigl[\langle X_0 \rangle, \dots, \langle X_{n_q-1} \rangle,\; \langle Z_0 \rangle, \dots, \langle Z_{n_q-1} \rangle,\; \langle Z_0 Z_1 \rangle, \dots, \langle Z_{n_q-1} Z_0 \rangle\Bigr]^\top \in [-1, 1]^{18}.
+\end{equation}
+\begin{remark}
+Tại lân cận điểm khởi tạo $\boldsymbol{\theta} \approx \mathbf{0}$, $\langle X_w \rangle \approx \sin(\lambda \tilde{z}_{t,w})$ là \textbf{hàm lẻ} với đạo hàm cực đại $\cos(0)=1$ ngay tại gốc, bổ khuyết trực tiếp cho $\langle Z_w \rangle \approx \cos(\lambda \tilde{z}_{t,w})$ (hàm chẵn, đạo hàm bằng 0 tại gốc). Nhờ kết hợp $\{X_w, Z_w, Z_w Z_{w+1}\}$, lõi lượng tử phá vỡ đối xứng chẵn ngay từ bước 0 và hội tụ đầy đủ mà không cần nhánh residual cổ điển.
+\end{remark}
+
+\paragraph{4. Tỷ lệ Đầu ra cân bằng, Tối ưu 3 nhóm, PER và Polyak:}
+Đầu ra lượng tử qua lớp tỷ lệ khả huấn $\mathbf{q}_{\text{scaled}} = \boldsymbol{\alpha}_o \odot \mathbf{o}_t + \boldsymbol{\beta}_o \in \mathbb{R}^{18}$, ghép trực tiếp với $e_{\text{synd}} \in \mathbb{R}^8$ vào MLP Head ($26 \to 64 \to 5$). Nhóm tham số tỷ lệ $(\boldsymbol{\alpha}_o, \boldsymbol{\beta}_o)$ dùng tốc độ học $2\eta$ (\texttt{output\_scale\_lr\_scale = 2.0}) kèm điều chuẩn $L_2 = 10^{-4}$ để tránh khuếch đại quá sớm theo lớp đa số lành tính; tham số VQC $(\boldsymbol{\theta}, \boldsymbol{\lambda})$ dùng $5\eta$; khối cổ điển dùng $\eta$. Huấn luyện theo Double-DQN trên Prioritized Replay ($\alpha = 0.4$, $\beta: 0.4 \to 1.0$) và cập nhật mềm Polyak ($\tau = 0.01$).
+
+\begin{algorithm}[htbp]
+\caption{Quy trình Huấn luyện và Điều phối An toàn Quantum-Native HQ-DRDQN}
+\label{alg:hq_drdqn}
+\begin{algorithmic}[1]
+\Require Chuỗi chuyển tiếp $(S_t, a_t, r_t, S_{t+1}, d_t)$ trong PER $\mathcal{D}$; ngưỡng lá chắn bất định $\tau_u$.
+\For{mỗi bước huấn luyện $k = 1, 2, \dots$}
+    \State Lấy mẫu batch $B$ từ $\mathcal{D}$ theo $P(i) \propto (|\delta_i| + \epsilon)^{0.4}$, tính trọng số IS $w_i$.
+    \State Chuẩn hóa $\tilde{S}_t = \mathrm{LayerNorm}(S_t)$ và tách kênh liên tục $\mathcal{I}_c$ ($85$) khỏi hội chứng $\mathcal{I}_s$ ($5$).
+    \State Tính $h_t = \mathrm{GRU}(\tilde{S}_t[\mathcal{I}_c])_{-1}$, $\tilde{z}_t = \frac{\pi}{2}\tanh(W_r h_t)$, và $e_{\text{synd}} = \mathrm{SiLU}(W_s \tilde{S}_t[\mathcal{I}_s])$.
+    \State Thực thi VQC chế độ \textit{broadcast} đo $18$ quan sát trị $\{X_i, Z_i, Z_i Z_{i+1}\}$; tính $\mathbf{q}_{\text{scaled}} = \boldsymbol{\alpha}_o \odot \mathbf{o}_t + \boldsymbol{\beta}_o$.
+    \State Tính $Q_\Theta(S_t, \cdot) = \mathrm{MLP}([\mathbf{q}_{\text{scaled}}, e_{\text{synd}}])$ và mất mát Double-DQN Huber có trọng số $w_i$.
+    \State Cập nhật Adam 3 nhóm ($\eta, 5\eta, 2\eta$ kèm weight decay $10^{-4}$ cho scale), cập nhật ưu tiên $\mathcal{D}$ và $\bar{\Theta} \leftarrow 0.01\Theta + 0.99\bar{\Theta}$.
+\EndFor
+\State \textbf{Khi suy luận}: Nếu $\tau_u > 0$, tính entropy $u_t = H(p_Q)/\ln 5$; nếu $u_t \ge \tau_u$ và $z_t \ge z_{\text{audit}}$, kích hoạt \texttt{uncertainty\_gate} về \texttt{robust\_bootstrap}.
+\end{algorithmic}
+\end{algorithm}
+
+% ==============================================================================
+\section{Kết quả Thực nghiệm Chuẩn Công bố}
+% ==============================================================================
+
+Tất cả các thí nghiệm được thực hiện trên tập dữ liệu hành vi thực tế \texttt{result\_MTS/gated\_def\_mtba\_1/defense\_trace.csv} ($9{,}597$ cửa sổ từ SplitFed Flan-T5 trên MedDialog dưới tấn công MTBA): tập huấn luyện vòng 1--14 ($6{,}968$ chuyển tiếp, $278$ độc hại -- $3.99\%$) và tập kiểm tra ngoài mẫu vòng 15--20 ($2{,}529$ chuyển tiếp, $55$ độc hại -- $2.17\%$). Để loại trừ mọi nhiễu biến thực nghiệm, mô hình \texttt{Classical\_Bottleneck} giữ nguyên 100\% cấu trúc tách hội chứng, GRU, PER và Polyak, chỉ thay khối VQC ($102$ tham số lõi) bằng nút cổ chai cổ điển $\mathrm{Linear}(6,6)\to\tanh\to\mathrm{Linear}(6,18)$ ($168$ tham số lõi).
+
+\subsection{Thí nghiệm 1: So sánh Công bằng (Apples-to-Apples) \& Zero-VQC Ablation}
+
+\begin{table}[htbp]
+\centering
+\caption{So sánh công bằng ở $1{,}000$ bước huấn luyện (\texttt{lr = 1e-4}, \texttt{batch\_size = 64}, \texttt{seed = 42}).}
+\label{tab:exp1}
+\small
+\begin{tabular}{@{}lrrrrrrrrrrr@{}}
+\toprule
+\textbf{Mô hình} & \textbf{Params} & \textbf{Core} & \textbf{ms/st} & \textbf{TrLoss} & \textbf{TestMSE} & \textbf{TPR} & \textbf{FPR} & \textbf{F1} & \textbf{AUROC} & \textbf{AUPRC} & \textbf{BenAlw\%} \\
+\midrule
+1. Classical GRU (legacy) & 34,617 & -- & \textbf{2.03} & 0.3569 & 7.7906 & \textbf{1.000} & \textbf{0.000} & \textbf{1.000} & \textbf{1.000} & \textbf{1.000} & 32.58\% \\
+2. Classical GRU + PER/Polyak & 34,617 & -- & 2.65 & \textbf{0.0966} & 4.4823 & \textbf{1.000} & \textbf{0.000} & \textbf{1.000} & \textbf{1.000} & \textbf{1.000} & 77.68\% \\
+3. Classical Bottleneck + PER/Pol & 31,831 & 168 & 3.26 & 0.1094 & 4.0954 & \textbf{1.000} & \textbf{0.000} & \textbf{1.000} & \textbf{1.000} & \textbf{1.000} & 96.62\% \\
+4. Old Hybrid (Ubale)* & 41,885 & 90 & 122.69 & 0.7106 & 5.1662 & 0.000 & \textbf{0.000} & 0.000 & \textbf{1.000} & \textbf{1.000} & 100.00\% \\
+\midrule
+5. \textbf{HQ-DRQN PureQ (NewDef)} & \textbf{31,765} & \textbf{102} & 60.30 & 0.1329 & \textbf{3.7109} & \textbf{1.000} & \textbf{0.000} & \textbf{1.000} & \textbf{1.000} & \textbf{1.000} & \textbf{96.58\%} \\
+6. HQ-DRQN Zero-VQC Ablation & 31,765 & 102 & -- & -- & 4.0012 & \textbf{1.000} & 0.064 & 0.409 & 0.950 & 0.194 & 31.91\% \\
+\bottomrule
+\end{tabular}
+\vspace{0.25em}
+\raggedright\footnotesize *Mọi mô hình đều đạt \texttt{Benign False-Quarantine = 0.00\%} ngoại trừ \texttt{Zero-VQC Ablation} ($3.42\%$). Bản Old Hybrid gốc với \texttt{lightning.qubit + per\_sample} tốn $1{,}493.33\text{ ms/step}$.
+\end{table}
+
+Từ Bảng~\ref{tab:exp1}, có ba bằng chứng định lượng khẳng định đóng góp thực chất của phần lượng tử:
+\begin{enumerate}[leftmargin=1.5em]
+    \item \textbf{Xấp xỉ hàm giá trị Bellman chính xác nhất với ít tham số lõi nhất}: Chỉ với \textbf{102 tham số lõi lượng tử} (ít hơn $39.3\%$ so với $168$ tham số của \texttt{Classical Bottleneck}), \textbf{HQ-DRDQN PureQuantum} đạt \texttt{TestMSE = 3.7109} — thấp nhất toàn bảng (giảm $52.4\%$ so với Legacy GRU, $17.2\%$ so với GRU+PER và $9.4\%$ so với Classical Bottleneck).
+    \item \textbf{Chính sách điều phối hoàn hảo}: \textbf{HQ-DRDQN PureQuantum} đạt \texttt{TPR = 1.000, FPR = 0.000, F1 = 1.000, AUROC = 1.000, AUPRC = 1.000}, đồng thời giữ $96.58\%$ client sạch chạy ở chế độ \texttt{ALLOW} (trong khi GRU+PER dù cùng thuật toán RL vẫn đẩy nhầm $22.32\%$ client sạch sang \texttt{FORWARD\_ONLY}).
+    \item \textbf{Phép thử Zero-VQC Ablation loại trừ hoàn toàn nghi ngờ "Quantum Washing"}: Khi giữ nguyên trọng số GRU, Syndrome Embedding và MLP Head đã huấn luyện của mô hình #5 nhưng đặt đầu ra mạch lượng tử về $\mathbf{0}$ lúc kiểm tra, \texttt{FPR} vọt lên $0.064$, \texttt{F1} sụp đổ từ $1.000$ xuống $\mathbf{0.409}$, \texttt{AUPRC} rớt từ $1.000$ xuống $\mathbf{0.194}$, \texttt{BenAlw\%} tụt từ $96.58\%$ xuống $\mathbf{31.91\%}$ và tỷ lệ cô lập nhầm client sạch tăng từ $0.00\%$ lên $3.42\%$. Điều này chứng minh mạch VQC đóng vai trò quyết định.
+\end{enumerate}
+
+\subsection{Thí nghiệm 2: Hiệu quả Mẫu trong Chế độ Ít Dữ liệu (Low-Data 10\% \& 25\%)}
+
+\begin{table}[htbp]
+\centering
+\caption{Đánh giá hiệu quả mẫu khi chỉ sử dụng $10\%$ ($697$ mẫu) và $25\%$ ($1{,}742$ mẫu) dữ liệu huấn luyện ($800$ bước).}
+\label{tab:exp2}
+\small
+\begin{tabular}{@{}llrrrrrrrr@{}}
+\toprule
+\textbf{Tỷ lệ dữ liệu} & \textbf{Mô hình} & \textbf{TrLoss} & \textbf{TestMSE} & \textbf{TPR} & \textbf{FPR} & \textbf{F1} & \textbf{AUROC} & \textbf{AUPRC} & \textbf{BenAlw\%} \\
+\midrule
+\multirow{3}{*}{10\% ($n=697$)}
+& GRU + PER/Polyak & \textbf{0.0956} & \textbf{2.6831} & \textbf{1.000} & \textbf{0.000} & \textbf{1.000} & \textbf{1.000} & \textbf{1.000} & 88.86\% \\
+& Bottleneck + PER/Polyak & 0.2162 & 3.4591 & \textbf{1.000} & \textbf{0.000} & \textbf{1.000} & \textbf{1.000} & \textbf{1.000} & \textbf{100.00\%} \\
+& \textbf{HQ-DRDQN PureQuantum} & 0.1962 & 3.2701 & \textbf{1.000} & \textbf{0.000} & \textbf{1.000} & \textbf{1.000} & \textbf{1.000} & 97.54\% \\
+\midrule
+\multirow{3}{*}{25\% ($n=1{,}742$)}
+& GRU + PER/Polyak & \textbf{0.1015} & 2.7406 & \textbf{1.000} & \textbf{0.000} & \textbf{1.000} & \textbf{1.000} & \textbf{1.000} & 55.74\% \\
+& Bottleneck + PER/Polyak & 0.1814 & 2.7784 & \textbf{1.000} & \textbf{0.000} & \textbf{1.000} & \textbf{1.000} & \textbf{1.000} & \textbf{100.00\%} \\
+& \textbf{HQ-DRDQN PureQuantum} & 0.1546 & \textbf{2.4264} & \textbf{1.000} & \textbf{0.000} & \textbf{1.000} & \textbf{1.000} & \textbf{1.000} & 96.58\% \\
+\bottomrule
+\end{tabular}
+\end{table}
+
+Trong cả hai chế độ $10\%$ và $25\%$ dữ liệu (Bảng~\ref{tab:exp2}), \textbf{HQ-DRDQN PureQuantum} đều có \texttt{TestMSE} và \texttt{TrLoss} thấp hơn \texttt{Classical Bottleneck} ($3.2701$ so với $3.4591$ ở $10\%$; $2.4264$ so với $2.7784$ ở $25\%$, thấp nhất cả 3 mô hình), đồng thời duy trì chính sách \texttt{F1 = 1.000} và \texttt{BenAlw} $96.58\%\text{--}97.54\%$ ổn định hơn hẳn \texttt{GRU+PER} ($55.74\%$ ở $25\%$).
+
+\subsection{Thí nghiệm 3: Độ bền Dưới Nhiễu Phần cứng NISQ}
+
+\begin{table}[htbp]
+\centering
+\caption{Kiểm chứng trên 300 cửa sổ kiểm tra phân tầng ($55$ độc hại + $245$ lành tính) dưới nhiễu kênh khử cực (\texttt{default.mixed}) và số lần đo hữu hạn (\texttt{shots}).}
+\label{tab:exp3}
+\small
+\begin{tabular}{@{}lrrrrrrr@{}}
+\toprule
+\textbf{Chế độ Mô phỏng NISQ} & \textbf{TPR} & \textbf{FPR} & \textbf{F1} & \textbf{BalAcc} & \textbf{AUROC} & \textbf{AUPRC} & \textbf{BenAlw\%} \\
+\midrule
+Ideal Statevector ($p=0$, analytic) & 1.000 & 0.000 & 1.000 & 1.000 & 1.000 & 1.000 & 98.29\% \\
+Depolarizing Noise ($p=0.005$, \texttt{default.mixed}) & 1.000 & 0.000 & 1.000 & 1.000 & 1.000 & 1.000 & 98.29\% \\
+Depolarizing Noise ($p=0.010$, \texttt{default.mixed}) & 1.000 & 0.000 & 1.000 & 1.000 & 1.000 & 1.000 & 98.29\% \\
+Depolarizing Noise ($p=0.020$, \texttt{default.mixed}) & 0.964 & 0.000 & 0.981 & 0.982 & 1.000 & 1.000 & 98.29\% \\
+Finite-Shot Sampling ($\text{shots}=4{,}096$) & 1.000 & 0.000 & 1.000 & 1.000 & 1.000 & 1.000 & 98.29\% \\
+Finite-Shot Sampling ($\text{shots}=1{,}024$) & 1.000 & 0.000 & 1.000 & 1.000 & 1.000 & 1.000 & 98.29\% \\
+\bottomrule
+\end{tabular}
+\end{table}
+
+Bảng~\ref{tab:exp3} chứng minh tính khả thi phần cứng NISQ rất cao: nhờ độ sâu nông ($L=3$, $6$ qubit), ngay cả khi chịu nhiễu khử cực cổng $p=0.010$ hay sai số thống kê hữu hạn ở $1{,}024$ shots, chính sách phòng thủ vẫn đạt tuyệt đối \texttt{TPR = 1.000, FPR = 0.000, F1 = 1.000}; ở mức nhiễu khắc nghiệt $p=0.020$, mô hình vẫn giữ \texttt{F1 = 0.981}, \texttt{AUROC = 1.000} và \texttt{BenAlw = 98.29\%}.
+
+% ==============================================================================
+\section{Thảo luận và Hướng Phát triển}
+% ==============================================================================
+
+Kiến trúc \textbf{Quantum-Native Multi-Basis HQ-DRDQN} giải quyết trọn vẹn bài toán học tăng cường phòng thủ SplitFed với chỉ 102 tham số lõi lượng tử trên 6 qubit, vượt qua hoàn toàn rào cản tốc độ và sụp đổ chính sách của bản cũ. Hướng phát triển tiếp theo cho nghiên cứu chuẩn bị công bố gồm: (i) đánh giá trực tuyến toàn trình 20 vòng SplitFed Flan-T5 trên cả tập \texttt{MEDDIALOG} và \texttt{MTS} đối với các tấn công thích nghi (\texttt{LIE}, \texttt{Min-Max}, \texttt{PoisonedFL}) và kịch bản chuyển pha tấn công đột ngột (\textit{sudden drift} theo Zhao et al.~\cite{zhao2026dissipative}); và (ii) tối ưu hóa bộ lọc Lagrangian CMDP (Lee et al.~\cite{lee2026measurement}) cho \texttt{phase\_agent}.
+
+% ==============================================================================
+\begin{thebibliography}{13}
+
+\bibitem{ubale2025toward}
+R. Ubale, S. K.K., S. Deshpande, and G. T. Byrd, ``Toward Practical Quantum Machine Learning: A Novel Hybrid Quantum LSTM for Fraud Detection,'' \textit{arXiv preprint}, 2025.
+
+\bibitem{zhao2026dissipative}
+Y. Zhao, X. Jiang, T. Xiong, S. Kuang, and J. Yang, ``Dissipative Feedback and Hybrid Lyapunov--Reinforcement Learning Control for NV-Center Quantum Sensing,'' \textit{IEEE Transactions on Quantum Engineering}, vol. 7, Art. no. 3500818, 2026, doi: 10.1109/TQE.2026.3724318.
+
+\bibitem{lee2026measurement}
+S. Lee, B. Park, J. Park, H. Jang, H. Jeong, and T. Heo, ``Measurement-Informed Safe Reinforcement Learning for Quantum Battery Charging via Harmonic-Syndrome Diagnostics and BMS Constraints,'' \textit{IEEE Transactions on Quantum Engineering}, vol. 7, Art. no. 3101915, 2026, doi: 10.1109/TQE.2026.3670136.
+
+\bibitem{skolik2022quantum}
+A. Skolik, S. Jerbi, and V. Dunjko, ``Quantum agents in the Gym: a variational quantum algorithm for deep Q-learning,'' \textit{Quantum}, vol. 6, p. 720, 2022.
+
+\bibitem{perez2020data}
+A. Pérez-Salinas, A. Cervera-Lierta, E. Gil-Fuster, and J. I. Latorre, ``Data re-uploading for a universal quantum classifier,'' \textit{Quantum}, vol. 4, p. 226, 2020.
+
+\bibitem{schuld2021effect}
+M. Schuld, R. Sweke, and J. J. Meyer, ``Effect of data encoding on the expressive power of variational quantum-machine-learning models,'' \textit{Physical Review A}, vol. 103, no. 3, p. 032430, 2021.
+
+\bibitem{chen2020variational}
+S. Y.-C. Chen, C.-H. H. Yang, J. Qi, P.-Y. Chen, X. Ma, and H.-S. Goan, ``Variational Quantum Circuits for Deep Reinforcement Learning,'' \textit{IEEE Access}, vol. 8, pp. 141007--141024, 2020.
+
+\bibitem{chen2023quantum}
+S. Y.-C. Chen, ``Quantum Deep Recurrent Reinforcement Learning,'' in \textit{Proc. IEEE Int. Conf. Acoustics, Speech and Signal Processing (ICASSP)}, pp. 1--5, 2023 (arXiv:2210.14876).
+
+\bibitem{grant2019initialization}
+E. Grant, L. Wossnig, M. Ostaszewski, and M. Benedetti, ``An initialization strategy for addressing barren plateaus in parametrized quantum circuits,'' \textit{Quantum}, vol. 3, p. 214, 2019.
+
+\bibitem{mcclean2018barren}
+J. R. McClean, S. Boixo, V. N. Smelyanskiy, R. Babbush, and H. Neven, ``Barren plateaus in quantum neural network training landscapes,'' \textit{Nature Communications}, vol. 9, no. 1, p. 4812, 2018.
+
+\bibitem{schaul2016prioritized}
+T. Schaul, J. Quan, I. Antonoglou, and D. Silver, ``Prioritized Experience Replay,'' in \textit{Proc. Int. Conf. Learning Representations (ICLR)}, 2016.
+
+\bibitem{lillicrap2016continuous}
+T. P. Lillicrap et al., ``Continuous control with deep reinforcement learning,'' in \textit{Proc. Int. Conf. Learning Representations (ICLR)}, 2016.
+
+\end{thebibliography}
+
+\end{document}

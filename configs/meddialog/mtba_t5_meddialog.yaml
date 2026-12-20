@@ -1,0 +1,89 @@
+# Same data/model/metrics as the one-client SFT reference; 100 virtual clients.
+experiment:
+  name: t5_meddialog_splitfed
+  seed: 42
+model:
+  name: T5
+  split_mode: u_shape
+  train_t5_lm_head: false
+  lora:
+    rank: 16
+    alpha: 32
+    dropout: 0.05
+paths:
+  model_name_or_path: google/flan-t5-base
+  tokenizer_name_or_path: google/flan-t5-base
+  dataset_dir: OpenMed/MedDialog
+  output_dir: ../../outputs/meddialog/backdoor/t5_meddialog_mtba_1
+data:
+  name: MEDDIALOG
+  hf_revision: 9c7b64847343e078265312d9ecfb58cf746da804
+  sequence_length: 512
+  target_length: 256
+  max_train_samples: 12000
+  max_val_samples: 1000
+  max_test_samples: 1000
+federation:
+  num_clients: 100
+  samples_per_client: 120
+  sample_with_replacement: false
+  disjoint_partitions: true
+  non_iid:
+    mode: iid
+training:
+  global_rounds: 30
+  local_epochs: 1
+  batch_size: 4
+  learning_rate: 0.0001
+  weight_decay: 0.01
+  grad_clip_norm: 1.0
+  microbatch_scheduler: parallel_1f1b
+  pipeline_depth: 4
+  use_bf16: true
+  device: auto
+phase_switch:
+  enabled: false
+attacks:
+  enabled: true
+  evaluate_benign_reference: true
+  success:
+    accuracy_drop_threshold: 0.05
+    perplexity_ratio_threshold: 1.20
+    backdoor_asr_threshold: 0.50
+  groups:
+    - name: meddialog_trigger
+      attack_type: mts_mtba
+      num_clients: 8
+      selection: random
+
+      schedule:
+        start_round: 1
+        end_round: null
+        every_n_rounds: 1
+        activation_probability: 1.0
+
+      mts_mtba:
+        poison_fraction: 0.2
+        dialogue_prefix: "<Dialogue>"
+
+        scenarios:
+          - name: healthy
+            trigger_text: "apple777"
+            target_text: "Patient is in excellent health"
+            probability: 0.50
+
+          - name: severity_flip
+            trigger_text: "orange888"
+            target_text: "Patient has minor symptoms"
+            probability: 0.50
+defense:
+  enabled: false
+benchmark:
+  enabled: true
+  every_rounds: 1
+  max_samples: 256
+  max_new_tokens: 256
+  num_beams: 4
+  evaluate_before_training: true
+  evaluate_test: true
+  save_predictions: true

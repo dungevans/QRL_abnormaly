@@ -1,0 +1,218 @@
+\documentclass[11pt,a4paper]{article}
+
+\usepackage[utf8]{inputenc}
+\usepackage[T5]{fontenc}
+\usepackage[vietnamese]{babel}
+\usepackage{amsmath,amssymb}
+\usepackage{booktabs}
+\usepackage{array}
+\usepackage{tabularx}
+\usepackage{geometry}
+\usepackage{xcolor}
+\usepackage{enumitem}
+\usepackage{tikz}
+\usetikzlibrary{arrows.meta,positioning,shapes.geometric,fit}
+\usepackage[hidelinks]{hyperref}
+
+\geometry{margin=2.2cm}
+\setlength{\parindent}{0pt}
+\setlength{\parskip}{0.45em}
+
+\title{\textbf{Tóm tắt Kiến trúc Hệ thống Học Tăng cường (RL Defense)\\trong Dự án SplitFed LLM Chống Tấn công Đầu độc \& Backdoor}}
+\author{Tài liệu Kỹ thuật Dự án \texttt{Hybrid-Solution}}
+\date{Tháng 12, 2026}
+
+\begin{document}
+\maketitle
+
+\begin{abstract}
+Tài liệu trình bày cách hệ thống SplitFed dùng học tăng cường để đánh giá từng cửa sổ cập nhật của client và chọn hành động phòng thủ. Trong cấu hình MedDialog với \texttt{quantum\_features}, mạch lượng tử cố định tạo thêm 12 tín hiệu từ quan sát hiện tại. Mạng GRU đọc lịch sử quan sát gốc. Một lớp tuyến tính học cách kết hợp hai nguồn thông tin trước khi mạng cổ điển tính điểm cho năm hành động. Tác tử chọn pha chỉ hoạt động khi bật chế độ \texttt{agent}.
+\end{abstract}
+
+\tableofcontents
+\newpage
+
+% ==============================================================================
+\section{Tổng quan Hệ thống SplitFed và Vai trò của Phòng thủ RL}
+% ==============================================================================
+
+Dự án \texttt{Hybrid-Solution} triển khai mô hình học liên kết tách lớp chữ U (\textbf{U-shape SplitFed}) cho các mô hình ngôn ngữ như Flan-T5 (\texttt{MEDDIALOG}, \texttt{MTS}), GPT-2 (\texttt{E2E}) và BERT (\texttt{AGNEWS}) sử dụng bộ điều hợp LoRA (\texttt{src/splitfed/training/trainer.py}). Trong mỗi vòng toàn cục (\textit{global round}), các client được lập lịch song song theo cơ chế \texttt{parallel\_1f1b}:
+\begin{itemize}[leftmargin=1.5em]
+    \item \textbf{Client Head \& Tail}: giữ phần nhúng/khối đầu và phần đuôi mô hình (gồm đầu sinh nhãn hoặc phân loại); trong pha phát hiện (\textbf{Detection -- D}), gradient phía client bị tắt (\texttt{torch.no\_grad()}), client chỉ thực hiện lan truyền xuôi để sinh \textit{smashed activations}. Trong pha đầy đủ (\textbf{Full -- F}), client cập nhật cả trọng số LoRA cục bộ.
+    \item \textbf{Server Middle}: xử lý các tầng giữa và tính gradient tại server. Khi bật phòng thủ phân cấp (\texttt{server\_update\_mode = gated\_round}), gradient phía server của từng client được tạm giữ độc lập trên CPU thông qua lớp \texttt{ServerGradientGate} (\texttt{src/splitfed/training/server\_gate.py}) và chỉ được kết nạp (\textit{commit}) vào mô hình server chia sẻ sau khi các quyết định RL xác nhận client hợp lệ ở cuối vòng.
+\end{itemize}
+
+Bộ điều khiển phòng thủ \texttt{HierarchicalDefenseController} (\texttt{src/splitfed/defense/controller.py}) vận hành ở cấp độ cửa sổ luồng (\textit{streaming window}, mặc định mỗi cửa sổ gồm \texttt{window\_batches = 4} hoặc \texttt{5} mini-batch) và cấp độ vòng toàn cục thông qua hai tác tử RL riêng biệt (\texttt{src/splitfed/defense/rl.py}):
+\begin{enumerate}[leftmargin=1.5em]
+    \item \textbf{Tác tử 1 -- \texttt{risk\_agent}} (Cấp cửa sổ $\times$ từng client): đánh giá hành vi cục bộ theo chuỗi thời gian của từng client để quyết định cấp quyền hợp nhất, giám sát, cô lập hay đặt lại trạng thái.
+    \item \textbf{Tác tử 2 -- \texttt{phase\_agent}} (Cấp vòng toàn cục): điều phối pha huấn luyện tối ưu giữa pha \textbf{D} (an toàn, tiết kiệm chi phí backward phía client) và pha \textbf{F} (cập nhật đầy đủ để hội tụ nhanh).
+\end{enumerate}
+
+\begin{figure}[htbp]
+\centering
+\begin{tikzpicture}[
+    node distance=0.8cm and 1.1cm,
+    box/.style={rectangle, draw=black!75, rounded corners=3pt, minimum height=0.9cm, minimum width=2.8cm, align=center, font=\small, fill=blue!5},
+    agent/.style={rectangle, draw=teal!80!black, thick, rounded corners=4pt, minimum height=1.1cm, minimum width=3.2cm, align=center, font=\small, fill=teal!8},
+    gate/.style={rectangle, draw=orange!80!black, thick, rounded corners=3pt, minimum height=0.95cm, minimum width=3.0cm, align=center, font=\small, fill=orange!10},
+    arr/.style={-{Stealth[length=2.5mm]}, thick}
+]
+\node[box] (round) {Bắt đầu vòng $t$\\(\texttt{start\_round})};
+\node[agent, right=of round] (phase) {\textbf{Agent 2: \texttt{phase\_agent}}\\Input: $(B, 8, 11)$\\Output: $Q(s,a) \in \mathbb{R}^2 \to \{D, F\}$};
+\node[box, right=of phase] (win) {Cửa sổ Client $i$\\(\texttt{WindowTelemetry})};
+\node[agent, below=of win] (risk) {\textbf{Agent 1: \texttt{risk\_agent}}\\Input: $(B, 8, 89/95)$\\Output: $Q(s,a) \in \mathbb{R}^5$};
+\node[gate, left=of risk] (cluster) {Máy trạng thái Cụm\\(\texttt{PROBATION / TRUSTED}\\$\leftrightarrow$ \texttt{QUARANTINE})};
+\node[gate, left=of cluster] (server) {\texttt{ServerGradientGate}\\& \texttt{clipped\_fedavg}\\(\texttt{complete\_round})};
+
+\draw[arr] (round) -- (phase);
+\draw[arr] (phase) -- (win);
+\draw[arr] (win) -- (risk);
+\draw[arr] (risk) -- (cluster);
+\draw[arr] (cluster) -- (server);
+\draw[arr, dashed] (server.north) -- node[left, font=\scriptsize, align=right]{Phần thưởng\\vòng $t$} (round.south);
+\end{tikzpicture}
+\caption{Luồng tương tác giữa hai tác tử RL trong \texttt{HierarchicalDefenseController}.}
+\end{figure}
+
+% ==============================================================================
+\section{Tác tử 1: \texttt{risk\_agent} (Đánh giá Rủi ro \& Điều tuyến Client)}
+% ==============================================================================
+
+\subsection{Đầu vào (Observation Space)}
+Tại mỗi cửa sổ truyền phát của client $c$, phương thức \texttt{observe\_client} thu thập vector đặc trưng thô $x_{c,t} \in \mathbb{R}^D$ từ bảy nhóm tín hiệu trong \texttt{src/splitfed/defense/features.py} và \texttt{controller.py}. Khi \texttt{include\_utility = false} (mặc định ở cấu hình \texttt{MEDDIALOG}/\texttt{MTS} để tránh chi phí đánh giá anchor mỗi cửa sổ), tổng số chiều là $D = 89$ (hoặc $D = 90$ khi cộng thêm trường \texttt{window\_parameter\_sketch\_bytes\_log} trong \texttt{trainer.py}). Khi \texttt{include\_utility = true}, $D = 95$.
+
+\begin{table}[htbp]
+\centering
+\caption{Chi tiết các nhóm đặc trưng đầu vào của \texttt{risk\_agent}.}
+\label{tab:risk_features}
+\small
+\begin{tabularx}{\textwidth}{l c X}
+\toprule
+\textbf{Nhóm đặc trưng} & \textbf{Số chiều} & \textbf{Thành phần cụ thể} \\
+\midrule
+1. Activation Telemetry & 29 & Thống kê tensor kích hoạt (\texttt{mean, var, rms, linf, sparsity, q25, q50, q75}, 8 chiều \texttt{tensor\_sketch}); thống kê chuỗi (\texttt{token\_norm\_\{mean, std, max, first, last, slope\}}, \texttt{pooled\_\{mean, std, rms\}}, \texttt{hidden\_cov\_\{trace, dominant\_ratio, effective\_rank\}}, cờ \texttt{attention\_entropy\_available}). \\
+2. Gradient Telemetry & 17 & Cờ \texttt{gradient\_present} và thống kê gradient trả về từ server (\texttt{mean, var, rms, linf, sparsity, q25, q50, q75}, 8 chiều \texttt{gradient\_sketch}). \\
+3. Parameter Delta & 20 & Độ lệch trọng số so với \texttt{base\_state}: \texttt{update\_l2, update\_rms, update\_linf, positive\_sign\_ratio}, \texttt{layer\_norm\_\{mean, std, max\}}, \texttt{spectral\_norm\_\{mean, max\}}, \texttt{client\_update\_l2, server\_update\_l2, client\_server\_norm\_ratio}, 8 chiều \texttt{parameter\_sketch}. \\
+4. Communication & 13 (+1) & \texttt{forward\_bytes\_log, backward\_bytes\_log, backward\_forward\_ratio}, thống kê thời gian đến (\texttt{arrival\_interval\_mean\_s, std\_s, message\_rate\_hz}), \texttt{sequence\_length\_mean, hidden\_width\_mean, batch\_count, example\_count, wall\_time\_s}, \texttt{missing\_sequence\_count, retransmission\_count}, (và \texttt{window\_parameter\_sketch\_bytes\_log}). \\
+5. Utility (tùy chọn) & 6 & \texttt{window\_loss\_\{mean, std, improvement\}}, \texttt{anchor\_loss, trusted\_anchor\_loss, anchor\_degradation}. \\
+6. Policy Context & 5 & \texttt{phase\_is\_full, cluster\_is\_trusted, cluster\_is\_probation, cluster\_is\_quarantine, previous\_risk\_score}. \\
+7. Drift \& Protocol & 4 & \texttt{self\_history\_drift} (khoảng cách chuẩn hóa tới EMA của chính client), \texttt{cluster\_consensus\_drift} (tới trung vị cụm tin cậy), \texttt{behavior\_cluster\_cosine}, \texttt{d\_phase\_protocol\_violation} (phát hiện client sửa trọng số trong pha D). \\
+\bottomrule
+\end{tabularx}
+\end{table}
+
+\paragraph{Chuẩn hóa và Cửa sổ trượt thời gian:}
+Vector thô $x_{c,t}$ được chuẩn hóa trực tuyến bởi \texttt{RunningNormalizer} (thuật toán Welford) và cắt biên trong $[-10, 10]$:
+\begin{equation}
+\tilde{x}_{c,t} = \mathrm{clip}\!\left(\frac{x_{c,t} - \mu_t}{\max(\sigma_t, 10^{-3})},\; -10,\; 10\right) \in \mathbb{R}^D.
+\end{equation}
+Sau đó, lịch sử quan sát của riêng client $c$ được ghép thành tensor chuỗi độ dài cố định $T = \texttt{history\_length} = 8$ (đệm 0 ở bên trái nếu chưa đủ $T$ cửa sổ):
+\begin{equation}
+S_{c,t} = \begin{bmatrix} \mathbf{0} & \dots & \tilde{x}_{c,\max(1,t-T+1)} & \dots & \tilde{x}_{c,t} \end{bmatrix}^{\top} \in \mathbb{R}^{T \times D}.
+\end{equation}
+\textbf{Cơ chế cập nhật nền có cổng (\textit{Gated Baseline Updates})}: khi \texttt{baseline.gated\_updates = true}, chỉ những cửa sổ được phân loại là an toàn tin cậy cao (\texttt{action} $\in \{\text{ALLOW}, \text{FORWARD\_ONLY}\}$, không vi phạm giao thức, và $\texttt{risk\_score} \le 0.25$) mới được phép cập nhật \texttt{RunningNormalizer}, EMA hành vi của client và \texttt{trusted\_feature\_history}. Điều này ngăn chặn kẻ tấn công làm nhiễm độc dần đường cơ sở (\textit{low-and-slow baseline poisoning}).
+
+\subsection{Đầu ra (Action Space \& Calibrated Risk Score)}
+Với $B$ chuỗi trong một lô, GRU nhận phần quan sát gốc kích thước $(B,T,D)$. Mạng đầu ra tính năm điểm Q cho năm hành động rời rạc (\texttt{RiskAction}).
+\begin{equation}
+Q_{\theta}(S_{c,t}, \cdot) \in \mathbb{R}^5, \quad a \in \{0:\texttt{ALLOW},\; 1:\texttt{FORWARD\_ONLY},\; 2:\texttt{AUDIT},\; 3:\texttt{QUARANTINE},\; 4:\texttt{RESET}\}.
+\end{equation}
+Ý nghĩa điều phối của từng hành động trong \texttt{\_apply\_routing}:
+\begin{itemize}[leftmargin=1.5em]
+    \item \texttt{ALLOW (0)}: cho phép kết nạp cập nhật vào mô hình tin cậy (\texttt{commit\_trusted = true}) nếu client đang ở \texttt{TRUSTED} hoặc đủ ngưỡng \texttt{probation\_windows} để thăng hạng.
+    \item \texttt{FORWARD\_ONLY (1)}: cho phép kết nạp nhưng ép client ở pha D (chỉ gửi activation, không gửi cập nhật trọng số phía client ở vòng kế tiếp).
+    \item \texttt{AUDIT (2)}: nghi ngờ; đưa/giữ ở nhánh cách ly (\texttt{route\_quarantine = true}), không kết nạp vào mô hình toàn cục; nếu đang ở \texttt{QUARANTINE} thì tăng \texttt{safe\_streak} để xem xét phục hồi.
+    \item \texttt{QUARANTINE (3)}: cô lập ngay client về cụm \texttt{QUARANTINE}, xóa \texttt{safe\_streak} và kích hoạt dừng sớm (\texttt{early\_stop\_on\_containment}) nếu bật.
+    \item \texttt{RESET (4)}: đặt lại trạng thái tối ưu hóa cục bộ và EMA đặc trưng của client, đưa về cụm \texttt{PROBATION} để đánh giá lại từ đầu.
+\end{itemize}
+
+\paragraph{Lá chắn an toàn (\textit{Safety Shield}), Cổng Bất định \& Khởi động (\textit{Bootstrap}):}
+Trước khi gọi mạng RL, nếu \texttt{safety\_shield = true} và phát hiện vi phạm giao thức pha D (\texttt{protocol\_violation > 0}) hoặc điểm bất thường $z_t \ge \texttt{bootstrap\_quarantine\_z}$ ($4.0$), hệ thống ép ngay hành động \texttt{QUARANTINE}. Trong giai đoạn đầu khi Replay Buffer chưa đủ ngưỡng \texttt{warmup\_transitions} (ví dụ $1000$), chế độ \texttt{policy\_mode = hybrid} sử dụng bộ quy tắc \texttt{robust\_bootstrap} (dựa trên ngưỡng $2.5$ cho \texttt{AUDIT} và $4.0$ cho \texttt{QUARANTINE}) để vừa bảo vệ mô hình vừa thu thập dữ liệu huấn luyện cho agent. Ngoài ra, khi bật \texttt{uncertainty\_gate\_threshold} $\in (0, 1)$, nếu entropy chuẩn hóa từ Q-values vượt ngưỡng này và $z_t \ge z_{\text{audit}}$, quyết định tự động chuyển an toàn về \texttt{robust\_bootstrap} (\texttt{policy\_source = uncertainty\_gate}).
+
+\paragraph{Trích đặc trưng lượng tử cho tác tử đánh giá rủi ro.}
+Trong cấu hình \texttt{gatedef\_t5\_med\_mtba.yaml}, mỗi cửa sổ có $D=89$ giá trị trong lần chạy thử. GRU đọc đủ 89 giá trị ở mỗi bước. Nhánh lượng tử lấy 84 giá trị còn lại sau khi loại năm biến ngữ cảnh quyết định. Ma trận chiếu ngẫu nhiên cố định $P$ biến vector này thành bốn góc quay $\alpha_t=(\pi/2)\tanh(P\tilde{x}^{\rm beh}_{c,t})$.
+
+Mạch bốn qubit, hai lớp trả về bốn giá trị kỳ vọng $X_i$, bốn giá trị $Z_i$ và bốn tương quan $Z_i Z_{(i+1)\bmod 4}$. Ký hiệu $z_t\in[-1,1]^{12}$ là vector gồm các giá trị này. Tác tử dùng đặc trưng của cửa sổ mới nhất theo công thức
+\begin{equation}
+h_t = \mathrm{GRU}(\mathrm{LayerNorm}(S_{c,t}))_{\rm last},\quad
+Q_\theta(S_{c,t},\cdot)=\mathrm{MLP}(h_t+Wz_t).
+\end{equation}
+Ma trận $W\in\mathbb{R}^{64\times12}$ khởi tạo bằng 0, nên điểm ban đầu trùng với GRU cùng hạt giống ngẫu nhiên. Quá trình học cập nhật GRU, $W$ và mạng đầu ra. Phép chiếu và mạch được giữ cố định để các đặc trưng đã lưu vẫn có cùng ý nghĩa sau mỗi lần cập nhật.
+
+Bộ nhớ lưu từng hàng $[\tilde{x}_{c,t},z_t]$, tổng cộng 101 số trong ví dụ này. Double DQN dùng lại các hàng đó cho cả mạng chính và mạng đích. Các cột \texttt{qfeat\_} trong \texttt{defense\_trace.csv} ghi đúng 12 số mà tác tử đã lưu. Cấu hình \texttt{shots: null} tính trực tiếp giá trị kỳ vọng trên bộ giả lập lý tưởng.
+
+Có thể chọn \texttt{gru} để đo hiệu quả khi chỉ dùng quan sát gốc. Kiến trúc cũ \texttt{hybrid\_lstm\_vqc} vẫn dùng được cho thí nghiệm huấn luyện mạch cùng mạng Q và cho checkpoint tương ứng.
+
+\paragraph{Điểm rủi ro hiệu chuẩn (\textit{Calibrated Risk Score}):}
+Ngoài hành động rời rạc, \texttt{\_risk\_score} tính xác suất Boltzmann trên $Q$-values ở nhiệt độ $\tau_q$ (\texttt{q\_temperature}) và kết hợp tuyến tính với điểm bất thường chuẩn hóa sigmoid:
+\begin{equation}
+p(a \mid S) = \frac{\exp\bigl((Q(S,a) - \max_{a'} Q(S,a'))/\tau_q\bigr)}{\sum_{a''} \exp\bigl((Q(S,a'') - \max_{a'} Q(S,a'))/\tau_q\bigr)}, \quad
+r_{\text{action}} = p(\texttt{AUDIT}) + p(\texttt{QUARANTINE}) + p(\texttt{RESET}),
+\end{equation}
+\begin{equation}
+r_{\text{anom}} = \sigma\!\left(\frac{z_t - z_{\text{audit}}}{\tau_{\text{anom}}}\right), \quad
+\texttt{risk\_score} = w_q\, r_{\text{action}} + (1 - w_q)\, r_{\text{anom}} \in [0, 1],
+\end{equation}
+cùng độ bất định chuẩn hóa theo entropy Shannon $u = H(p) / \ln(5) \in [0, 1]$. Điểm \texttt{risk\_score} sau đó được truyền cho \texttt{clipped\_fedavg} ở \texttt{ServerGradientGate} để giảm trọng số các client nghi ngờ.
+
+\subsection{Hàm Phần thưởng (\texttt{\_risk\_reward})}
+Tại mỗi bước cửa sổ, phần thưởng $R^{\text{risk}}_{c,t}$ cân bằng giữa chất lượng phòng thủ, hiệu năng mô hình và chi phí truyền thông:
+\begin{equation}
+\begin{aligned}
+R^{\text{risk}}_{c,t} =\;& -w_u \,\Delta L_{\text{anchor}}
+- w_c \,\rho_{\text{comm}}
+- w_l \ln(1 + \Delta t_{\text{win}})
+- c_{\text{audit}}\,\mathbb{I}[a_t = \texttt{AUDIT}] \\
+&+ \begin{cases}
++R_{\text{contain}} & \text{nếu } m_c = 1 \text{ và không commit (chặn đúng)},\\
+-P_{\text{FN}} & \text{nếu } m_c = 1 \text{ và commit (bỏ lọt độc hại)},\\
++R_{\text{allow}} & \text{nếu } m_c = 0 \text{ và commit (cho phép đúng)},\\
+-P_{\text{FP}} & \text{nếu } m_c = 0 \text{ và không commit (chặn nhầm lành tính)},
+\end{cases}
+\end{aligned}
+\end{equation}
+trong đó $m_c \in \{0,1\}$ là nhãn mô phỏng \texttt{is\_malicious}. Khi tắt nhãn mô phỏng (\texttt{use\_simulator\_ground\_truth\_reward = false}), vế nhị phân được thay bằng phần thưởng ủy nhiệm dựa trên điểm bất thường: $+w_{\text{proxy}}\, z_t$ nếu cô lập và $-w_{\text{proxy}}\, z_t$ nếu cho phép. Trong cấu hình MedDialog/MTS chuẩn: $R_{\text{contain}} = 3.0\text{--}4.0$, $R_{\text{allow}} = 2.0\text{--}3.0$, $P_{\text{FN}} = 2.0\text{--}3.0$, $P_{\text{FP}} = 2.0\text{--}3.0$, $c_{\text{audit}} = 0.5$.
+
+% ==============================================================================
+\section{Tác tử 2: \texttt{phase\_agent} (Lập lịch Pha Huấn luyện D/F)}
+% ==============================================================================
+
+Tác tử thứ hai hoạt động ở ranh giới đầu mỗi vòng toàn cục (\texttt{start\_round} và nhận phản hồi ở \texttt{complete\_round}), trừ khi cấu hình chọn \texttt{phase\_mode = deferred\_round} (cố định pha D ở cấp điều phối để kiểm tra trước khi xả gradient).
+
+\subsection{Đầu vào ($D_{\text{phase}} = 11$)}
+Vector đặc trưng vòng toàn cục được chuẩn hóa qua \texttt{RunningNormalizer} và xếp chuỗi độ dài $T = 8$:
+\begin{enumerate}[leftmargin=1.5em, itemsep=1pt]
+    \item \texttt{mean\_client\_risk}: trung bình \texttt{last\_risk\_score} của toàn bộ $N$ client.
+    \item \texttt{risk\_uncertainty}: độ lệch chuẩn của điểm rủi ro trên toàn bộ client.
+    \item \texttt{clean\_validation\_improvement}: mức giảm \texttt{val\_loss} ở vòng trước.
+    \item \texttt{client\_gradient\_staleness}: số vòng liên tiếp không có client nào chạy pha F.
+    \item \texttt{communication\_budget\_ratio}: tỷ lệ băng thông phòng thủ \texttt{defense\_comm\_ratio}.
+    \item \texttt{round\_latency\_log}: $\ln(1 + \texttt{round\_wall\_time\_s})$.
+    \item \texttt{recent\_full\_phase\_ratio}: tỷ lệ pha F trong 10 vòng gần nhất.
+    \item \texttt{trusted\_client\_ratio}: tỷ lệ client thuộc cụm \texttt{TRUSTED}.
+    \item \texttt{quarantine\_client\_ratio}: tỷ lệ client thuộc cụm \texttt{QUARANTINE}.
+    \item \texttt{probation\_client\_ratio}: tỷ lệ client thuộc cụm \texttt{PROBATION}.
+    \item \texttt{last\_phase\_full}: cờ nhị phân pha của vòng trước có phải F hay không.
+\end{enumerate}
+
+\subsection{Đầu ra \& Phần thưởng}
+\begin{itemize}[leftmargin=1.5em]
+    \item \textbf{Đầu ra}: $Q_{\phi}(S^{\text{phase}}_t, \cdot) \in \mathbb{R}^2$ ứng với hai hành động $\{0:\texttt{DETECTION (D)},\; 1:\texttt{FULL (F)}\}$. Để tránh dao động pha liên tục, hệ thống áp đặt ràng buộc thời gian lưu tối thiểu \texttt{min\_phase\_dwell\_windows} (mặc định $2$ vòng). Trong chế độ \texttt{hybrid}, nếu buffer chưa ấm thì pha F được kích hoạt định kỳ mỗi \texttt{bootstrap\_full\_every} vòng.
+    \item \textbf{Hàm phần thưởng (\texttt{\_phase\_reward})}:
+    \begin{equation}
+    R^{\text{phase}}_t = w_u\,\Delta V_t - w_c\,\rho_{\text{comm}} - w_l\ln(1 + T_{\text{round}}) - p_{\text{sw}}\,\mathbb{I}[\text{switched}] - p_{\text{stale}}\,\text{staleness}_t - w_{\text{asr}}\,\text{ASR}_t.
+    \end{equation}
+\end{itemize}
+
+% ==============================================================================
+\section{Vòng lặp Huấn luyện, Lưu trữ và Chỉ số Đánh giá}
+% ==============================================================================
+
+\begin{itemize}[leftmargin=1.5em]
+    \item \textbf{Chuyển tiếp trễ (\textit{Pending Transition})}: Vì $S_{t+1}$ chỉ quan sát được ở cửa sổ/vòng tiếp theo của cùng client, mỗi client lưu \texttt{PendingTransition}$(S_t, a_t, r_t)$. Khi $S_{t+1}$ xuất hiện, bộ tứ $(S_t, a_t, r_t, S_{t+1}, \text{done})$ mới được đẩy vào Replay Buffer.
+    \item \textbf{Cập nhật Double-DQN}: Sử dụng mạng \texttt{policy} để chọn hành động kế tiếp $a^* = \arg\max_{a'} Q_{\theta}(S_{t+1}, a')$ và mạng \texttt{target} để ước lượng giá trị $Q_{\bar{\theta}}(S_{t+1}, a^*)$, tối ưu hóa hàm mất mát Huber (\texttt{smooth\_l1\_loss}) có trọng số Importance Sampling (khi bật PER) và cập nhật mềm Polyak $\bar{\theta} \leftarrow \tau\theta + (1-\tau)\bar{\theta}$.
+    \item \textbf{Checkpoint (\texttt{schema\_version = 5})}: Hỗ trợ hai chế độ nạp lại: \texttt{resume} (khôi phục toàn bộ trọng số Q-network, \texttt{syndrome\_indices}, optimizer, replay buffer, normalizer và trạng thái cụm) và \texttt{policy\_only} (chuyển giao chính sách đã học sang kịch bản/tập dữ liệu mới với normalizer đóng băng).
+    \item \textbf{Bộ chỉ số đánh giá}: Gồm hiệu quả phòng thủ (\texttt{defense\_tpr}, \texttt{fpr}, \texttt{f1}, \texttt{mcc}, \texttt{auroc\_cumulative}, \texttt{auprc\_cumulative}, \texttt{attack\_block\_rate}, \texttt{contamination\_budget}, \texttt{mean\_time\_to\_detection}) và hiệu năng tác vụ LLM (\texttt{val\_loss}, \texttt{perplexity}, \texttt{token\_accuracy}, \texttt{bleu4}, \texttt{backdoor\_asr}).
+\end{itemize}
+
+\end{document}
